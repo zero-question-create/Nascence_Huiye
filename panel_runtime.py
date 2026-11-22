@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import os
+import queue
 import re
 import signal
 import socket
@@ -45,6 +46,8 @@ LOG_CAT_THINKING = "thinking"
 LOG_CAT_PLUGIN = "plugin"
 LOG_CAT_OLLAMA = "ollama"
 LOG_CAT_CONNECTION = "connection"
+# 终端日志写线程：与核心日志解耦，避免控制台阻塞把认知循环一起拖死。
+_TERMINAL_LISTENER = None
 _OLLAMA_EXTERNAL = False
 _OLLAMA_HINT = "ollama复用本地模型，无日志"
 _OLLAMA_HINT_SENT = False
@@ -222,7 +225,13 @@ def configure_logging():
     """统一日志配置：轮转写盘 + 终端输出 + 事件总线转发。
 
     桌面面板与 Web 面板都调用它，保证日志页/日志推送的内容一致。
+
+    终端输出走独立线程 + 有界队列：Windows 控制台一旦进入“选择”模式，
+    任何 stdout 写入都会阻塞。若日志在认知循环/事件循环线程里直接写终端，
+    控制台的选择状态就会把整个运行环境冻住（2026-11-21 实际发生过）。
+    现在队列满时直接丢弃终端副本，磁盘日志与事件总线不受影响。
     """
+    global _TERMINAL_LISTENER
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     formatter = logging.Formatter(
         "%(asctime)s.%(msecs)03d [%(levelname)s] [%(threadName)s] %(name)s: %(message)s",
@@ -231,8 +240,19 @@ def configure_logging():
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     root.handlers.clear()
+
+    # 重新配置时先停掉旧的终端写线程；只等 1 秒，避免它正卡在控制台写入时
+    # 反过来拖住启动/关停（线程本身是 daemon，进程退出时会被回收）。
+    if _TERMINAL_LISTENER is not None:
+        try:
+            _TERMINAL_LISTENER.stop()
+        except Exception:
+            pass
+        _TERMINAL_LISTENER = None
+
     # 轮转写盘：单文件超过上限自动切分并保留有限份数，避免长时间运行撑满磁盘
-    from logging.handlers import RotatingFileHandler
+    from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
+
     file_handler = RotatingFileHandler(
         SESSION_LOG, maxBytes=LOG_FILE_MAX_BYTES, backupCount=LOG_FILE_BACKUPS, encoding="utf-8"
     )
@@ -242,10 +262,39 @@ def configure_logging():
     signal_handler.setFormatter(formatter)
     root.addHandler(signal_handler)
 
+    class _DropQueueHandler(QueueHandler):
+        """队列满时丢弃终端的副本，绝不阻塞日志调用方。"""
+
+        dropped = 0
+
+        def enqueue(self, record):
+            try:
+                self.queue.put_nowait(record)
+            except queue.Full:
+                type(self).dropped += 1
+
+    class _ResilientQueueListener(QueueListener):
+        """停止时只等 1 秒：写线程可能正卡在被选中的控制台上。"""
+
+        def stop(self):
+            try:
+                self.enqueue_sentinel()
+            except Exception:
+                pass
+            thread = getattr(self, "_thread", None)
+            if thread is not None:
+                thread.join(timeout=1.0)
+            self._thread = None
+
     original_stdout = sys.__stdout__
     terminal_handler = logging.StreamHandler(original_stdout)
     terminal_handler.setFormatter(formatter)
-    root.addHandler(terminal_handler)
+    terminal_queue = queue.Queue(maxsize=2000)
+    root.addHandler(_DropQueueHandler(terminal_queue))
+    listener = _ResilientQueueListener(terminal_queue, terminal_handler)
+    listener.start()
+    _TERMINAL_LISTENER = listener
+
     sys.stdout = StreamToLogger(logging.getLogger("stdout"), logging.INFO)
     sys.stderr = StreamToLogger(logging.getLogger("stderr"), logging.ERROR)
 
@@ -311,6 +360,8 @@ class Runtime:
         self._lock = threading.Lock()
         self._fake_lock = threading.Lock()
         self._shutdown_done = False
+        # 面板模式负责插件生命周期；本地聊天室只初始化核心，不碰插件。
+        self.manage_plugins = True
 
     def start_ollama(self):
         import requests
@@ -490,10 +541,11 @@ class Runtime:
             return 0.0
         return time.time() - self.init_started_at
 
-    def initialize(self):
+    def initialize(self, autostart_plugins: bool = True):
         with self._lock:
             if self.initialized:
                 return
+            self.manage_plugins = bool(autostart_plugins)
             t_start = time.time()
             state = {"name": None, "t": t_start}
 
@@ -607,10 +659,12 @@ class Runtime:
             except Exception:
                 logging.exception("全局认知循环启动失败（面板仍可用）")
             # 按上次面板关闭前的启停状态恢复插件服务（用户点过“启动”的才恢复）。
-            try:
-                self._start_autostart_plugins()
-            except Exception:
-                logging.exception("插件自动启动调度失败（面板仍可用）")
+            # 本地聊天室模式不需要这些软件服务，保持终端干净、启动更快。
+            if autostart_plugins:
+                try:
+                    self._start_autostart_plugins()
+                except Exception:
+                    logging.exception("插件自动启动调度失败（面板仍可用）")
 
     def _start_autostart_plugins(self):
         """面板启动后，自动拉起上次处于“运行中”的插件。"""
@@ -881,7 +935,8 @@ class Runtime:
             return
         self._shutdown_done = True
         logging.info("控制面板正在停止全部服务")
-        self._stop_all_plugins()
+        if self.manage_plugins:
+            self._stop_all_plugins()
         self.stop_cognitive()
         self.stop_qq()
         try:

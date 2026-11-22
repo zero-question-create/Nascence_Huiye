@@ -6,6 +6,11 @@
 
 set -e
 
+# UTF-8：保证中文聊天内容与提示符正常显示
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
+export LANG="${LANG:-C.UTF-8}"
+
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$PROJECT_DIR"
 
@@ -103,7 +108,7 @@ trap cleanup SIGINT SIGTERM
 echo ""
 echo "=========================================="
 echo "  请选择启动模式:"
-echo "    1) CLI 命令行交互模式 (main.py)"
+echo "    1) 本地聊天室 (main.py)"
 echo "    2) QQ Bot 模式 (qq_bot.py)"
 echo "=========================================="
 echo ""
@@ -112,7 +117,7 @@ MODE_CHOICE=${MODE_CHOICE:-1}
 
 case "$MODE_CHOICE" in
     1)
-        echo "[*] 启动 CLI 模式..."
+        echo "[*] 启动本地聊天室..."
         python3 main.py
         ;;
     2)
@@ -120,7 +125,7 @@ case "$MODE_CHOICE" in
         python3 qq_bot.py
         ;;
     *)
-        echo "[!] 无效选择，启动 CLI 模式..."
+        echo "[!] 无效选择，启动本地聊天室..."
         python3 main.py
         ;;
 esac

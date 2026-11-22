@@ -187,6 +187,8 @@ def _system_prompt(has_apps: bool = False, extra_actions: dict = None) -> str:
             "要发你自己想说的话，用 say=true 的回复。不要用 app_do 让电脑插件去点输入框、粘贴或按发送。\n"
             "12. 【我的软件】里电脑标着“正在操作”或刚失败时，不要连续 app_do 同一件事；"
             "先等它结束，或者做别的。\n"
+            "13. 只有用户明确要求“再做一次/再发一次/再翻一页/再点一下”时，"
+            "才在该动作 JSON 里加 \"repeat_override\": true；只对这一次有效，不要自己加。\n"
         )
     return "".join(parts)
 

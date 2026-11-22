@@ -112,7 +112,7 @@ DEFAULT_CONFIG = {
     "qq_app_default_open": False,           # QQ 默认关闭：先累积未读，等动作层打开
     # ===== 电脑 / 虚拟桌面插件 =====
     "desktop_use_real_desktop": False,      # True=不启动虚拟工作桌面，直接操作真实 Windows 桌面
-    "desktop_max_steps": 12,                # 单个电脑任务最多几步
+    "desktop_max_steps": 8,                 # 单个电脑任务最多几步（常用任务走快路径）
     "desktop_task_timeout": 180,            # 单个电脑任务超时（秒）
     "desktop_thought_window": 10,           # 插件运行时把思考窗口设为 9~11 条
     "desktop_allow_screenshot": False,      # 是否允许操作手显式截图（默认不截图）
@@ -121,6 +121,9 @@ DEFAULT_CONFIG = {
     "desktop_allow_shell_windows": True,    # 允许操作 Progman/WorkerW/任务栏等 shell 窗口（放行所有窗口）
     "desktop_coordinate_fence": True,       # 坐标必须落在目标窗口/工作桌面内
     "desktop_snapshot_bounds": True,        # 快照里附带元素屏幕矩形 @l,t,r,b
+    "desktop_snapshot_cache_ttl": 1.2,      # 同一窗口快照复用秒数；动作后主动失效
+    "desktop_runtime_enabled": True,        # 常驻桌面运行时：空闲只观察，目标到达才执行
+    "desktop_runtime_idle_interval": 5.0,   # 空闲刷新桌面概览的间隔（秒），不调用模型
     "desktop_observe_software": True,       # 软件打开后由电脑插件读窗口内容
     "desktop_launch_mode": "auto",          # auto=已打开就复用镜像，否则新开；new=总是新开；reuse=只复用镜像
     "desktop_window_mode": "float",         # float=窗口浮在工作区内（宿主键鼠可输入）；embed=真子窗口（可能无法接收宿主键盘）

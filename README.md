@@ -43,9 +43,11 @@ QQ 富消息配置：`qq_mini_program_max_chars`（小程序卡片解析后的�
 | **Web 控制面板（推荐）** | `run\启动控制面板.bat`（Windows）/ `bash run/启动控制面板.sh`（Linux） | 默认端口 `32123`（可在面板配置中修改），管理认知循环、插件服务、日志与配置 |
 | Docker 容器部署 | `docker compose up -d` | 容器化运行 Web 控制面板与 QQ 服务，端口映射 `32123` 与 `6700` |
 | 桌面控制面板（可选） | `python control_panel.py` | PyQt5 桌面窗口，功能与 Web 面板一致 |
-| CLI 对话 | `python main.py` | 本地调试入口 |
+| 本地聊天室 | `python main.py` | 终端聊天：后台认知循环 + 主动消息，仅显示双方对话 |
 | QQ Bot | `python qq_bot.py` | 不经过面板直接接入 NapCat（兼容入口，实现在 `plugins/qq_napcat`） |
 | 命令行选择 | `start.bat` / `bash start.sh` | 菜单选择 CLI 或 QQ Bot，并自动启动 Ollama |
+
+本地聊天室（`python main.py`）会在后台启动全局认知循环：终端只显示 `你: …` 与 `辉夜: …`，运行日志写入 `run/logs/cli.log`，不会混进聊天；辉夜可以在你输入间隙主动发消息，输入 `exit` / `quit` 退出。首次使用请先安装依赖（含 `prompt_toolkit`），或直接运行 `start.bat` / `bash start.sh`。
 
 Web 面板直接运行 `python web_panel.py` 亦可（从配置读取端口，默认 32123，亦支持 `--port` 临时指定）；`--open` 参数会在启动后自动打开浏览器。
 
@@ -77,7 +79,7 @@ Nascence_Huiye/
 ├── control_panel.py        # 桌面控制面板（PyQt5，可选）
 ├── panel_runtime.py        # 面板共享运行环境（Ollama/QQ 服务/落盘/关停）
 ├── qq_bot.py               # QQ 兼容入口（实现在 plugins/qq_napcat）
-├── main.py                 # CLI 交互入口
+├── main.py                 # 本地聊天室入口（实现在 core/cli_chat.py）
 ├── manager.py              # 管理员记忆注入工具
 ├── metrics_excel.py        # 指标导出（Excel + 折线图）
 ├── fix_memory_time.py      # 记忆时间戳修复脚本

@@ -1,7 +1,12 @@
 @echo off
 setlocal enabledelayedexpansion
 
-title Nascence Huiye - Starting...
+title Nascence Huiye
+
+:: UTF-8：避免中文提示、聊天内容在 cmd 里变成乱码
+chcp 65001 >nul 2>&1
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
 
 echo ==========================================
 echo  Nascence Huiye - Starting...
@@ -10,13 +15,17 @@ echo ==========================================
 set "PROJECT_DIR=%~dp0"
 cd /d "%PROJECT_DIR%"
 
-:: ---------- 0. Check system Python ----------
+:: ---------- 0. 优先检查项目自带的 venv ----------
+set "VENV_PY=%PROJECT_DIR%venv\Scripts\python.exe"
+if exist "%VENV_PY%" goto :venv_ready
+
+:: venv 不存在时才检查系统 Python，并提示先运行安装脚本
 set "PYTHON_OK="
 python --version >nul 2>nul
-if %errorlevel% equ 0 set "PYTHON_OK=1"
+if not errorlevel 1 set "PYTHON_OK=1"
 if not defined PYTHON_OK (
     py --version >nul 2>nul
-    if %errorlevel% equ 0 set "PYTHON_OK=1"
+    if not errorlevel 1 set "PYTHON_OK=1"
 )
 if not defined PYTHON_OK (
     echo.
@@ -24,25 +33,23 @@ if not defined PYTHON_OK (
     echo.
     echo Please install Python from https://www.python.org/downloads/
     echo and make sure to check "Add Python to PATH" during installation.
-    echo Then reopen the terminal and run this script again.
+    echo Then reopen the terminal and run setup.ps1 first.
     echo.
     pause
     exit /b 1
 )
-echo [OK] Python found
+echo [Error] Virtual env not found. Please run setup.ps1 first.
+pause
+exit /b 1
 
-:: ---------- 1. Check venv ----------
-if not exist "%PROJECT_DIR%venv\Scripts\python.exe" (
-    echo [Error] Virtual env not found. Please run setup.ps1 first.
-    pause
-    exit /b 1
-)
+:venv_ready
 echo [OK] Virtual env found
 
-:: ---------- 2. Ensure data dirs ----------
+:: ---------- 1. 确保数据目录 ----------
 if not exist "%PROJECT_DIR%data\test" mkdir "%PROJECT_DIR%data\test"
+if not exist "%PROJECT_DIR%run\logs" mkdir "%PROJECT_DIR%run\logs"
 
-:: ---------- 3. Start Ollama ----------
+:: ---------- 2. 启动 Ollama ----------
 if defined OLLAMA_BASE_URL (
     set "OLLAMA_TARGET_URL=%OLLAMA_BASE_URL%"
 ) else (
@@ -87,7 +94,7 @@ if exist "%OLLAMA_BIN%" (
 )
 :ollama_ready
 
-:: ---------- 4. Check embedding model ----------
+:: ---------- 3. 检查 embedding 模型 ----------
 echo [*] Checking embedding model...
 powershell -Command "try { $r = Invoke-WebRequest -Uri '%OLLAMA_TARGET_URL%/api/tags' -UseBasicParsing -TimeoutSec 2; $d = $r.Content | ConvertFrom-Json; $found = $d.models | Where-Object { $_.name -like '*dmeta-embedding-zh*' }; if ($found) { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>&1
 if "!ERRORLEVEL!"=="0" (
@@ -99,11 +106,11 @@ if "!ERRORLEVEL!"=="0" (
     )
 )
 
-:: ---------- 5. Mode selection ----------
+:: ---------- 4. 选择启动模式 ----------
 echo.
 echo ==========================================
 echo  Select mode:
-echo    1) CLI Interactive (main.py)
+echo    1) Local chatroom (main.py)
 echo    2) QQ Bot (qq_bot.py)
 echo ==========================================
 echo.
@@ -111,18 +118,17 @@ echo.
 set /p MODE_CHOICE="Choice (1/2, default 1): "
 if "!MODE_CHOICE!"=="" set MODE_CHOICE=1
 
-call "%PROJECT_DIR%venv\Scripts\activate.bat"
-
 if "!MODE_CHOICE!"=="1" (
-    echo [*] Starting CLI mode...
-    python main.py
+    echo [*] Starting local chatroom...
+    "%VENV_PY%" main.py
 ) else if "!MODE_CHOICE!"=="2" (
     echo [*] Starting QQ Bot mode...
-    python qq_bot.py
+    "%VENV_PY%" qq_bot.py
 ) else (
-    echo [*] Invalid choice, starting CLI mode...
-    python main.py
+    echo [*] Invalid choice, starting local chatroom...
+    "%VENV_PY%" main.py
 )
 
-call deactivate
+echo.
+echo [*] Exited.
 pause

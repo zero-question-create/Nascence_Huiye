@@ -12,7 +12,9 @@
 
 import inspect
 import re
+import asyncio
 import datetime
+import threading
 import time
 import random
 from collections import deque
@@ -31,6 +33,7 @@ from .app_router import APP_ROUTER
 from .virtual_clock import clock
 from .biorhythm import BIORHYTHM
 from .repetition import ACTION_GUARD, OUTPUT_GUARD
+from .action_valve import ACTION_VALVE, ActionIntent, state_token as valve_state
 from config.constants import BOT_NAME
 from utils.dialogue_state import set_state, reset_state, get_state
 from utils.persistence import save_state
@@ -63,6 +66,24 @@ _keyword_queue = deque(maxlen=100)           # 关键词消费队列（每轮取
 _shallow_pool = deque(maxlen=20)             # 浅层意识池
 _cognitive_running = False                   # 循环运行状态
 _graceful_stop = False                       # 优雅停止标志（完成当前轮，不复搜）
+
+# ========== 本地聊天通道 ==========
+# CLI 聊天室注册一个本地通道后，没有打开任何“软件”时，认知循环的发言
+# 就落在终端里。它不是插件，也不参与软件门控；QQ/微信等正式运行时不会设置它。
+_local_channel = None
+_local_chat_active = False
+
+# ========== 认知循环唤醒信号 ==========
+# 输入线程写入关键词后不必等循环的 3~10 秒休眠走完，立即唤醒本轮。
+_wake_lock = threading.Lock()
+_wake_loop = None
+_wake_event = None
+
+# ========== 本轮用户消息（一次性 pinned）==========
+# CLI 收到的一句话必须先作为“对方刚说的话”进入本轮思考，否则它可能
+# 被关键词过滤掉，辉夜只对旧记忆作答。这里与记事本回看一样是一次性通道。
+_pending_chat_lock = threading.Lock()
+_pending_chat_messages = []                   # [(真实时间戳, 带时间标签的文本)]
 
 
 class KeywordMailbox:
@@ -156,6 +177,89 @@ def inject_message_keywords(keywords: list):
     """由消息处理层调用，将消息 jieba 分词后的关键词加入消费队列"""
     if keywords:
         _keyword_queue.append(keywords)
+        _wake_cognitive_loop()
+
+
+def _wake_cognitive_loop():
+    """从任意线程唤醒认知循环，让它立刻处理刚注入的输入。"""
+    with _wake_lock:
+        loop = _wake_loop
+        event = _wake_event
+    if loop is None or event is None:
+        return
+    try:
+        loop.call_soon_threadsafe(event.set)
+    except RuntimeError:
+        # 循环已经关闭；注入内容留在信箱里，下次启动仍会读到。
+        pass
+
+
+def set_local_channel(channel):
+    """注册/注销本地聊天通道（CLI 用）。
+
+    channel 为 None 时注销。注册后，没有打开任何软件时认知循环的
+    发言会交给它；语言模型仍是全局 primary，提示词不变。
+    """
+    global _local_channel, _local_chat_active
+    _local_channel = channel
+    _local_chat_active = channel is not None
+
+
+def get_local_channel():
+    return _local_channel
+
+
+def is_local_chat_active() -> bool:
+    return bool(_local_chat_active)
+
+
+def inject_chat_message(texts, real_ts: float = None):
+    """把用户刚说的一句话挂到下一轮，作为一次性 pinned 记忆。
+
+    texts 是理解层拆出的第一人称片段；没有片段时由调用方给原文兜底。
+    只消费一次，避免同一句话在后续轮次里被反复当成新消息。
+    """
+    if not texts:
+        return
+    from utils.time_phrases import get_relative_time_phrase
+
+    ts = float(real_ts if real_ts is not None else time.time())
+    phrase = get_relative_time_phrase(ts)
+    items = []
+    for text in texts:
+        text = str(text or "").strip()
+        if text:
+            items.append((ts, f"[{phrase}] {text}"))
+    if not items:
+        return
+    with _pending_chat_lock:
+        _pending_chat_messages.extend(items)
+    _wake_cognitive_loop()
+
+
+def _has_pending_chat() -> bool:
+    with _pending_chat_lock:
+        return bool(_pending_chat_messages)
+
+
+def _consume_chat_messages() -> list:
+    with _pending_chat_lock:
+        items = list(_pending_chat_messages)
+        _pending_chat_messages.clear()
+    return items
+
+
+def _restore_chat_messages(items) -> None:
+    if not items:
+        return
+    with _pending_chat_lock:
+        _pending_chat_messages[:0] = list(items)
+    _wake_cognitive_loop()
+
+
+def _clear_chat_messages() -> None:
+    with _pending_chat_lock:
+        _pending_chat_messages.clear()
 
 
 # ========== 关键词信箱（模块级单例）==========
@@ -166,6 +270,7 @@ KEYWORDS = KeywordMailbox(max_active=12)
 def inject_keywords(keywords: list, source: str = "msg"):
     """把关键词追加进信箱（不立即消费），供下一轮合并使用。"""
     KEYWORDS.add(keywords, source)
+    _wake_cognitive_loop()
 
 
 def keyword_snapshot() -> tuple:
@@ -184,6 +289,7 @@ def inject_time_intent(intent: str):
     global _time_intent
     if intent:
         _time_intent = str(intent).strip().lower()
+        _wake_cognitive_loop()
 
 
 def consume_time_intent() -> str:
@@ -205,6 +311,7 @@ def inject_user_input(text: str):
     global _pending_user_input
     if text:
         _pending_user_input = str(text).strip()
+        _wake_cognitive_loop()
 
 
 def consume_user_input() -> str:
@@ -513,12 +620,12 @@ def mask_brackets(text: str) -> str:
 def generate_response(user_input: str, current_speaker: str = None,
                       internal: bool = False) -> tuple:
     """
-    本地命令窗 / 伪造思考的同步回复逻辑：
+    同步回复逻辑（控制面板“伪造思考”等兼容入口）：
     1、预处理输入
     2、LLM拆解
-    3、语义查找
-    4、体力行走扩散
-    5、LLM拼接
+    3、概念/语义/精确关键词检索 + 体力行走扩散
+    4、LLM拼接
+    5、把本轮输入与回复写入记忆
 
     返回 (reply, user_input, new_mem_ids, should_speak)：
       reply        —— 生成的文本（可能是内心独白）
@@ -534,101 +641,134 @@ def generate_response(user_input: str, current_speaker: str = None,
     user_input = user_input.replace("*","")     # 对输入进行预处理，防止污染，必要时可以注释这一行
     user_input = mask_brackets(user_input)      # 对输入进行预处理，防止污染，必要时可以注释这一行
 
-    # 阶段A：LLM 拆解输入，拿到关键词
-    # （概念与时间指代供 QQ 链路的概念层使用，此路径不消费）
-    mem_fragments, mode, new_state, keywords, _concept, _time_intent = decompose_input(user_input)
+    # 阶段A：LLM 拆解输入，拿到关键词、概念与时间指代
+    mem_fragments, mode, new_state, keywords, concept, time_intent = decompose_input(user_input)
+    keywords = list(keywords or [])
 
     # 更新对话状态
     if new_state:
         set_state(new_state)
         save_state()
 
-    # 存储记忆（按模式设置半衰期），不去重
+    # 存储记忆（按模式设置半衰期），不去重。
+    # 单条失败不能拖垮整轮对话：记录日志后继续，下一轮仍可再次写入。
     # 伪造思考/内部推演不是“别人告诉她的话”，不生成用户消息记忆。
     half_life = MODE_HALF_LIFE.get(mode, DEFAULT_HALF_LIFE)
     user_mem_ids = []
     if not internal:
         for frag in mem_fragments:
-            mid = create_memory(frag, half_life=half_life)
-            user_mem_ids.append(mid)
+            try:
+                user_mem_ids.append(create_memory(frag, half_life=half_life))
+            except Exception as e:
+                append_log(f"[CLI] 用户记忆入库失败: {frag[:40]} — {e}")
+        if concept and user_mem_ids:
+            try:
+                from .concept_store import record_concept
+                record_concept(concept, user_mem_ids, alias=user_input)
+            except Exception as e:
+                append_log(f"[概念层] 概念写入失败: {e}")
 
-    # 阶段B：关键词驱动的语义检索（faiss）
-    from core.memory_engine import memories
+    # 同步路径也要把本轮输入交给后台认知循环。
+    # 此前 CLI 只在这里算完一轮，概念层与关键词信箱完全收不到，
+    # 后台循环因此“看不见”CLI 里发生过的对话。
+    try:
+        inject_user_input(user_input)
+        inject_time_intent(time_intent)
+        merged_keywords = list(keywords)
+        for kw in extract_keywords_jieba(user_input):
+            if kw not in merged_keywords:
+                merged_keywords.append(kw)
+        if merged_keywords:
+            inject_keywords(merged_keywords, "generate_response")
+    except Exception as e:
+        append_log(f"[CLI] 关键词注入失败: {e}")
+
+    # 阶段B：概念定向检索（换说法也能召回同一件事）
+    concept_memories = []
+    try:
+        concept_memories, _names, _degraded = retrieve_by_concept(
+            keywords, time_intent, query_text=user_input, top_k=2
+        )
+    except Exception as e:
+        append_log(f"[概念路] 同步检索失败，继续向量检索: {e}")
+
+    # 阶段C：语义检索 + 精确关键词检索 + 体力行走式扩散
     seed_ids = []
-    faiss_results = []  # 新增：收集 faiss 检索结果
+    faiss_results = []
     if keywords:
         for kw in keywords:
-            similar = retrieve_similar(kw, k=5)
+            try:
+                similar = retrieve_similar(kw, k=5)
+            except Exception as e:
+                append_log(f"[检索] 向量检索失败（{kw}）: {e}")
+                continue
             for score, mem in similar:
                 if mem["id"] not in seed_ids:
                     seed_ids.append(mem["id"])
                 faiss_results.append((score, mem))
 
-    # 新增：精确关键词检索（词网）
     exact_results = []
     if keywords:
-        exact_results = retrieve_by_exact_keywords(keywords, k=5)
+        try:
+            exact_results = retrieve_by_exact_keywords(keywords, k=5)
+        except Exception as e:
+            append_log(f"[检索] 精确关键词检索失败: {e}")
         for score, mem in exact_results:
             if mem["id"] not in seed_ids:
                 seed_ids.append(mem["id"])
 
-    # 阶段C：体力行走式扩散（从种子出发，沿有向图走）
-    activated_memories = []  # 扩散激活的记忆
+    activated_memories = []
     if seed_ids:
-        activated = pathfind_activation(seed_ids, max_stamina=3, top_k=8)
-        activated_memories = [(mem["content"], score, mem["id"]) for mem, score in activated]
+        try:
+            activated = pathfind_activation(seed_ids, max_stamina=3, top_k=8)
+            activated_memories = [(mem, score) for mem, score in activated]
+        except Exception as e:
+            append_log(f"[扩散] 激活失败: {e}")
 
-    # 合并两路检索结果（用于后续兜底）
-    all_retrieved = faiss_results + [(score, mem) for score, mem in exact_results]
-
-    # 阶段C：体力行走式扩散（从种子出发，沿有向图走）
-    activated_memories = []  # 扩散激活的记忆
-    if seed_ids:
-        activated = pathfind_activation(seed_ids, max_stamina=3, top_k=8)
-        activated_memories = [(mem["content"], score, mem["id"]) for mem, score in activated]
-
-    # 收集检索阶段的所有高分结果（不去重，作为兜底）
-    all_retrieved = []
-    if keywords:
-        for kw in keywords:
-            similar = retrieve_similar(kw, k=5)
-            for score, mem in similar:
-                all_retrieved.append((mem["content"], score, mem["id"]))
-
-    # 合并：扩散结果 + 检索结果
+    # 合并：扩散结果 + 向量检索 + 精确关键词检索。
+    # 旧实现里这段被复制了两遍，第二遍把 all_retrieved 重置成纯向量结果，
+    # 精确关键词命中的记忆因此在合并前被丢掉，表现为“明明记得却搜不到”。
     combined = {}
-    for content, score, mem_id in activated_memories:
-        mem = memories.get(mem_id) or _load_memory_from_db(mem_id)
-        if mem and (mem_id not in combined or score > combined[mem_id][0]):
-            combined[mem_id] = (score, content, mem)
+    for mem, score in activated_memories:
+        mem_id = mem["id"]
+        if mem_id not in combined or score > combined[mem_id][0]:
+            combined[mem_id] = (score, mem)
 
-    for content, score, mem_id in all_retrieved:
-        mem = memories.get(mem_id) or _load_memory_from_db(mem_id)
-        if mem and (mem_id not in combined or score > combined[mem_id][0]):
-            combined[mem_id] = (score, content, mem)
-
-    # 排序、去重、截断
-    sorted_mems = sorted(combined.values(), key=lambda x: x[0], reverse=True)
-    seen_texts = set()
-    final_mem_objects = []
-    for score, content, mem in sorted_mems:
-        if content not in seen_texts:
-            seen_texts.add(content)
-            final_mem_objects.append(mem)
-        if len(final_mem_objects) >= 10:
-            break
+    for score, mem in faiss_results + exact_results:
+        mem_id = mem["id"]
+        if mem_id not in combined or score > combined[mem_id][0]:
+            combined[mem_id] = (score, mem)
 
     # 在生成带时间标记的记忆文本处
     from core.virtual_clock import clock
     from utils.time_phrases import get_relative_time_phrase
 
+    def _content_key(text: str) -> str:
+        return re.sub(r"^\[[^\]]+\]\s*", "", str(text or ""))
+
     timed_memories = []
     timestamps = []
-    for mem in final_mem_objects:
+    seen_contents = set()
+    for real_ts, text in concept_memories[:6]:
+        key = _content_key(text)
+        if key in seen_contents:
+            continue
+        seen_contents.add(key)
+        timed_memories.append(text)
+        timestamps.append(real_ts)
+
+    sorted_mems = sorted(combined.values(), key=lambda x: x[0], reverse=True)
+    for _score, mem in sorted_mems:
+        if len(timed_memories) >= 10:
+            break
+        content = mem["content"]
+        if content in seen_contents:
+            continue
+        seen_contents.add(content)
         virtual_ts = mem.get("creation_time", 0)
         real_ts = clock.to_real_time(virtual_ts)
         phrase = get_relative_time_phrase(real_ts)
-        timed_memories.append(f"[{phrase}] {mem['content']}")
+        timed_memories.append(f"[{phrase}] {content}")
         timestamps.append(real_ts)
 
     # 阶段D：LLM 拼接回复（传入关键词作为指引）
@@ -667,10 +807,27 @@ def generate_response(user_input: str, current_speaker: str = None,
             append_log(f"[重复抑制] CLI 回复近重复，未写入记忆：{reply[:40]}")
         else:
             OUTPUT_GUARD.add(reply)
-            bot_mem_id = create_memory(reply_memory, dedup=True, dedup_window=300.0)
-            user_mem_ids.append(bot_mem_id)
-            if len(user_mem_ids) > 1:
-                add_link(user_mem_ids[0], bot_mem_id, 0.8, "causal")
+            try:
+                bot_mem_id = create_memory(reply_memory, dedup=True, dedup_window=300.0)
+            except Exception as e:
+                bot_mem_id = None
+                append_log(f"[CLI] 回复记忆入库失败: {reply[:40]} — {e}")
+            if bot_mem_id:
+                user_mem_ids.append(bot_mem_id)
+                if len(user_mem_ids) > 1:
+                    try:
+                        add_link(user_mem_ids[0], bot_mem_id, 0.8, "causal")
+                    except Exception as e:
+                        append_log(f"[CLI] 回复记忆建链失败: {e}")
+                # 与全局认知循环一致：回复追加到最近概念，方便以后
+                # “你上次说什么”一类问题把她说过的话也召回。
+                try:
+                    from .concept_store import append_member, get_last_concept_id
+                    last_cid = get_last_concept_id()
+                    if last_cid:
+                        append_member(last_cid, bot_mem_id)
+                except Exception as e:
+                    append_log(f"[概念层] 回复追加失败: {e}")
             # 与全局认知循环一致：自己的近期想法进入 4~6 条短期窗口。
             SHORT_TERM.add_thought(reply, False)
     return reply, user_input, user_mem_ids, should_speak
@@ -805,17 +962,20 @@ def _emit_outbound(channel, text, kind: str = "text"):
 
 
 def _round_channel(default_channel=None):
-    """本轮行为通道：打开软件时跟随当前软件，否则用调用方给的兼容通道。
+    """本轮行为通道：本地聊天室优先（没有打开软件时），否则跟随当前软件。
 
     语言模型永远是全局 primary；这里只决定行为/发送落在哪个插件。
-    没有打开软件时，全局循环不给默认通道，因此不会主动发言。
+    没有打开软件时，全局循环不给默认通道，因此不会主动发言；
+    CLI 注册了本地通道后，发言落在终端聊天室。
     """
     try:
         if APP_CONTEXT.any_app_open():
             return APP_CONTEXT.current_channel()
     except Exception:
         pass
-    return default_channel
+    if default_channel is not None:
+        return default_channel
+    return _local_channel
 
 
 def _resolve_send_target(round_channel, fallback=None):
@@ -958,6 +1118,12 @@ async def _run_action_decision(loop, thought_text, should_speak, talk_sent,
     from . import asset_library as ASSETS
     from .action_layer import note_enabled
     apps = APP_CONTEXT.prompt_state()
+    # 本地聊天室只收发文字：没有打开任何软件时，不把聊天内容带进
+    # “软件动作”决策，避免她在终端聊天时顺手开软件或翻收藏。
+    if (channel is not None
+            and getattr(channel, "local_chat", False)
+            and not any(app.get("open") for app in apps)):
+        return None
     open_apps = [app for app in apps if app.get("open")]
     # 行为模型只在有软件可用时参与；打开/退出软件由本地 AppRouter 负责。
     # “可动手”的工具型软件（电脑/虚拟桌面）不要求先打开：
@@ -1023,7 +1189,7 @@ async def _run_action_decision(loop, thought_text, should_speak, talk_sent,
             should_speak=should_speak,
             said_text=thought_text if talk_sent else "",
             keywords=keywords,
-            context_hint=context_hint or ("刚刚有人在群里说话" if keywords and not action_apps else ""),
+            context_hint=context_hint or ("刚刚有人在群里说话" if keywords else ""),
             profile=profile,
             apps=action_apps,
             language_trace=language_trace,
@@ -1037,26 +1203,16 @@ async def _run_action_decision(loop, thought_text, should_speak, talk_sent,
         return None
     detail = result.get("detail") or ""
 
-    # 动作级硬去重：语言层可能连续几轮选中同一个 app_do/图片/对话。
-    if action in (
-        "app_do", "open_conversation", "image", "sticker", "send_clipboard",
-        "screenshot", "bilibili_video", "read_media", "plugin_forge",
-    ):
+    # app_do 与媒体发送保留动作签名冷却；软件动作交给通用动作阀，
+    # 它会在“界面/上下文确实变化”时允许合法重复（例如重新打开有 NEW 的会话）。
+    if action in ("app_do", "image", "sticker", "send_clipboard"):
         if action == "app_do":
             signature = "app_do:" + "".join(str(result.get("task") or "").split()).lower()
-        elif action == "open_conversation":
-            signature = "open:" + str(result.get("conversation") or result.get("id") or "")
-        elif action in ("image", "sticker"):
-            entry = result.get("entry") or {}
-            signature = f"{action}:{entry.get('id') or result.get('detail') or ''}"
         elif action == "send_clipboard":
             signature = "send_clipboard"
         else:
-            target = (
-                result.get("url") or result.get("media_id")
-                or result.get("bvid") or result.get("request") or ""
-            )
-            signature = f"{action}:{str(target)[:120]}"
+            entry = result.get("entry") or {}
+            signature = f"{action}:{entry.get('id') or result.get('detail') or ''}"
         if ACTION_GUARD.is_duplicate(signature, ttl=90.0):
             append_log(f"[重复抑制] 动作刚做过，跳过：{signature[:60]}")
             return None
@@ -1064,7 +1220,44 @@ async def _run_action_decision(loop, thought_text, should_speak, talk_sent,
 
     # -------- 软件动作：打开/关闭软件、点开对话、翻看更早 --------
     if action in APP_ACTIONS:
+        valve_intent = None
+        valve_state_token = ""
+        if action not in ("app_do", "send_clipboard"):
+            try:
+                valve_state_token = valve_state(*APP_CONTEXT.texts())
+            except Exception:
+                valve_state_token = ""
+            valve_intent = ActionIntent(
+                action=action,
+                target=str(
+                    result.get("conversation") or result.get("id")
+                    or result.get("app_id") or result.get("url")
+                    or result.get("media_id") or result.get("bvid") or ""
+                ),
+                payload=str(
+                    result.get("task") or result.get("request")
+                    or result.get("detail") or ""
+                ),
+                goal_id="cognition",
+                user_override=bool(result.get("repeat_override")),
+            )
+            verdict = ACTION_VALVE.check(valve_intent, valve_state_token)
+            if verdict.decision in ("block", "abort"):
+                append_log(f"[动作阀] 阻止 {action}：{verdict.reason}")
+                return None
+            if verdict.decision == "replan":
+                ACTION_VALVE.mark_replan("cognition")
+                append_log(f"[动作阀] 要求换动作：{action}（{verdict.reason}）")
+                return None
+            if verdict.decision == "wait" and verdict.delay > 0:
+                await asyncio.sleep(min(2.0, verdict.delay))
         outcome = await APP_CONTEXT.execute(action, result)
+        if valve_intent is not None:
+            ACTION_VALVE.record(
+                valve_intent, valve_state_token,
+                ok=bool(outcome) and not str(outcome).startswith(("失败", "没有", "找不到")),
+                detail=str(outcome or "")[:200],
+            )
         if outcome:
             append_log(f"[动作抉择] 软件动作 {action}: {outcome}")
             return outcome
@@ -1190,6 +1383,7 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
     global _keyword_queue, _shallow_pool, _cognitive_running, _graceful_stop
     global _keyword_continuity, _inhibited_seeds, _inhibited_edges, _inhibited_keywords
     global _pending_note_memory
+    global _wake_loop, _wake_event
 
     from .llm_interface import add_to_history
     # 强制转向分支要按 ID 取记忆内容，必须在本函数作用域内可见
@@ -1205,10 +1399,53 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
     _inhibited_keywords.clear()
     _keyword_queue.clear()
     KEYWORDS.clear()
+    _clear_chat_messages()
     SHORT_TERM.clear()
     APP_CONTEXT.clear()
     APP_ROUTER.reset()
+    # 认知层动作也走同一套动作阀；这个 goal 随认知循环启动/重启而重置。
+    ACTION_VALVE.begin_goal(
+        "cognition", text="认知动作",
+        deadline=30 * 24 * 3600, max_actions=100000,
+        max_replans=1000, max_no_progress=2,
+    )
     current_keywords = []
+
+    # 唤醒信号：消息/关键词注入线程通过 _wake_cognitive_loop() 立即打断休眠。
+    loop = asyncio.get_event_loop()
+    with _wake_lock:
+        _wake_loop = loop
+        _wake_event = asyncio.Event()
+
+    async def _nap(seconds: float):
+        """可被输入唤醒的休眠；没有新输入时按 seconds 正常走完。
+
+        用 asyncio.sleep 作为计时任务（而不是只等 Event），
+        这样测试里 patch asyncio.sleep 时仍能按轮次推进；
+        新输入到来时 Event 先完成，计时任务被取消。
+        """
+        event = _wake_event
+        if event is None:
+            await asyncio.sleep(seconds)
+            return
+        sleeper = asyncio.ensure_future(asyncio.sleep(max(0.1, seconds)))
+        waiter = asyncio.ensure_future(event.wait())
+        try:
+            await asyncio.wait(
+                {sleeper, waiter}, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            for task in (sleeper, waiter):
+                if not task.done():
+                    task.cancel()
+            for task in (sleeper, waiter):
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+            event.clear()
 
     # 兼容旧调用：只有显式给了发送回调/通道时才保留默认通道。
     # 正式全局循环不传这些参数，因此没有打开软件时不会主动发言。
@@ -1263,20 +1500,22 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
 
             # 本地软件门控：打开/退出软件由本地层决定，不经过插件动作 LLM。
             # 打开后软件内容会立即进入 AppContext，供本轮语言思考使用。
-            try:
-                statuses = APP_CONTEXT.prompt_state()
-                decision = await loop.run_in_executor(
-                    None,
-                    APP_ROUTER.tick,
-                    statuses,
-                    SHORT_TERM.texts(),
-                    APP_CONTEXT.last_content_ts(),
-                )
-                if decision:
-                    outcome = await APP_CONTEXT.execute(decision.get("action"), decision)
-                    append_log(f"[认知循环] 软件门控: {decision} → {outcome}")
-            except Exception as e:
-                append_log(f"[认知循环] 软件门控异常: {e}")
+            # 本地聊天室模式不跑这一层：终端聊天不需要后台去开 QQ/微信。
+            if not _local_chat_active:
+                try:
+                    statuses = APP_CONTEXT.prompt_state()
+                    decision = await loop.run_in_executor(
+                        None,
+                        APP_ROUTER.tick,
+                        statuses,
+                        SHORT_TERM.texts(),
+                        APP_CONTEXT.last_content_ts(),
+                    )
+                    if decision:
+                        outcome = await APP_CONTEXT.execute(decision.get("action"), decision)
+                        append_log(f"[认知循环] 软件门控: {decision} → {outcome}")
+                except Exception as e:
+                    append_log(f"[认知循环] 软件门控异常: {e}")
 
             # 本轮行为通道：打开软件后跟随该软件插件；没打开软件时为空。
             # 语言模型不随通道改变，仍由下面的全局 primary 完成。
@@ -1301,17 +1540,22 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
             # Step 2: 若无关键词，从记忆库取种子（线程安全）
             # ============================
             if not current_keywords:
-                seed_text = _pick_seed_text()
-                if seed_text:
-                    current_keywords = [seed_text]
-                    append_log(f"[认知循环] 无新消息，随机种子: {seed_text[:30]}...")
-                elif APP_CONTEXT.has_context():
-                    # 没有检索种子，但软件有未读提醒/打开着；仍然要进入行为思考，
-                    # 否则动作层永远没有机会“打开软件”。
-                    append_log("[认知循环] 无关键词/种子，但软件上下文存在，继续本轮")
+                if _has_pending_chat():
+                    # 对方刚说的一句话即使没有提取出关键词，也必须进入本轮思考；
+                    # 否则它会被“随机种子”挤掉，变成答非所问。
+                    append_log("[认知循环] 无关键词，但有一句刚收到的话，继续本轮")
                 else:
-                    await asyncio.sleep(10)
-                    continue
+                    seed_text = _pick_seed_text()
+                    if seed_text:
+                        current_keywords = [seed_text]
+                        append_log(f"[认知循环] 无新消息，随机种子: {seed_text[:30]}...")
+                    elif APP_CONTEXT.has_context():
+                        # 没有检索种子，但软件有未读提醒/打开着；仍然要进入行为思考，
+                        # 否则动作层永远没有机会“打开软件”。
+                        append_log("[认知循环] 无关键词/种子，但软件上下文存在，继续本轮")
+                    else:
+                        await _nap(10)
+                        continue
 
             # ============================
             # 阶段0：过滤被抑制的关键词
@@ -1424,12 +1668,14 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
                 inhibited_seeds=set(_inhibited_seeds.keys()),
                 inhibited_edges=set(_inhibited_edges.keys())
             )
-            if not related_pairs and not concept_memories and not APP_CONTEXT.has_context():
+            if (not related_pairs and not concept_memories
+                    and not APP_CONTEXT.has_context()
+                    and not _has_pending_chat()):
                 append_log("[认知循环] 无相关记忆，跳过本轮")
                 current_keywords = []
                 # 检索不到东西的关键词留在信箱里，只会每 3 秒被原样回灌一次
                 KEYWORDS.retain(current_keywords)
-                await asyncio.sleep(3)
+                await _nap(3)
                 continue
 
             related_memories = [text for _, text in related_pairs]
@@ -1466,6 +1712,15 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
                 append_log(f"[认知循环] 记事本内容并入本轮特供记忆: {note_mem[:60]}...")
 
             # ============================
+            # Step 3f: 本地聊天室刚收到的一句话（一次性）
+            # 作为 pinned 进入本轮，确保她是在回应“刚刚这句话”，
+            # 而不是只凭关键词检索到的旧记忆答非所问。
+            # ============================
+            chat_pairs = _consume_chat_messages()
+            if chat_pairs:
+                append_log(f"[认知循环] 本地聊天消息并入本轮: {[t for _, t in chat_pairs]}")
+
+            # ============================
             # Step 4: 拼接层处理
             # ============================
             state = get_state()
@@ -1475,6 +1730,7 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
                 [text for _, text in short_pairs]
                 + app_memories
                 + ([note_mem] if note_mem else [])
+                + [text for _, text in chat_pairs]
                 # 概念路带回的记忆作为特供：不参与评分、不被关键词过滤丢弃
                 + concept_texts
             )
@@ -1482,6 +1738,7 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
                 [ts for ts, _ in short_pairs]
                 + app_ts
                 + ([note_ts] if note_ts is not None else [])
+                + [ts for ts, _ in chat_pairs]
                 + concept_ts
             )
 
@@ -1500,21 +1757,28 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
             except Exception:
                 include_reasoning = False
 
-            result = await loop.run_in_executor(
-                None, lambda: BehaviorEngine(
-                    profile=None,
-                    plugin_id=APP_CONTEXT.current_app or "global",
-                ).think(
-                    related_memories, current_keywords, state,
-                    pinned=pinned_memories,
-                    timestamps=related_ts,
-                    pinned_timestamps=pinned_ts,
-                    body_state=body_state,
-                    include_reasoning=include_reasoning,
+            try:
+                result = await loop.run_in_executor(
+                    None, lambda: BehaviorEngine(
+                        profile=None,
+                        plugin_id=APP_CONTEXT.current_app or "global",
+                    ).think(
+                        related_memories, current_keywords, state,
+                        pinned=pinned_memories,
+                        timestamps=related_ts,
+                        pinned_timestamps=pinned_ts,
+                        body_state=body_state,
+                        include_reasoning=include_reasoning,
+                    )
                 )
-            )
+            except Exception:
+                # 语言层调用失败时，别把本轮用户消息吃掉：放回信箱，
+                # 等 API 恢复后还能再回应这句话。
+                _restore_chat_messages(chat_pairs)
+                raise
 
             if not result or not isinstance(result, dict):
+                _restore_chat_messages(chat_pairs)
                 current_keywords = []
                 #await asyncio.sleep(3)
                 continue
@@ -1528,6 +1792,7 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
 
             if not thought_text:
                 append_log("[认知循环] 行为思考返回空，跳过")
+                _restore_chat_messages(chat_pairs)
                 #await asyncio.sleep(3)
                 continue
 
@@ -1536,9 +1801,10 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
             # 由关键词清空自然恢复，不会形成新的无限循环。
             if OUTPUT_GUARD.is_repeat(thought_text):
                 append_log(f"[重复抑制] 跳过近重复念头：{thought_text[:40]}")
+                _restore_chat_messages(chat_pairs)
                 current_keywords = []
                 KEYWORDS.retain([])
-                await asyncio.sleep(3)
+                await _nap(3)
                 continue
             OUTPUT_GUARD.add(thought_text)
 
@@ -1558,8 +1824,13 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
 
             # F08：写记忆含同步嵌入请求，放线程池避免阻塞事件循环；
             # 同一次写入里把她的回复追加到刚刚归入的概念，让"你上次说什么"也能召回。
+            # 写库失败不能拖垮发送：本轮思想仍应显示/送达，只是这条记忆暂缺。
             def _write_reply_memory():
-                mid = create_memory(memory_text, dedup=True, dedup_window=300.0)
+                try:
+                    mid = create_memory(memory_text, dedup=True, dedup_window=300.0)
+                except Exception as exc:
+                    append_log(f"[认知循环] 回复记忆入库失败: {thought_text[:40]} — {exc}")
+                    return None
                 try:
                     from .concept_store import append_member, get_last_concept_id
                     last_cid = get_last_concept_id()
@@ -1570,7 +1841,8 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
                 return mid
 
             mem_id = await loop.run_in_executor(None, _write_reply_memory)
-            _shallow_pool.append(mem_id)
+            if mem_id:
+                _shallow_pool.append(mem_id)
 
             append_log(f"[认知循环] 【回复】: {thought_text}")
 
@@ -1596,7 +1868,9 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
                 talk_sent = delivered is not False     # 兼容未返回值的旧签名
                 if delivered is False:
                     append_log(f"[认知循环] 消息发送失败，历史标记为未送达: {thought_text[:30]}")
-                seq = add_to_history(None, None, thought_text)
+                # 历史来源跟随本轮通道：本地聊天记为 CLI，插件记为插件来源。
+                channel_source = str(getattr(round_channel, "source", "") or "QQ")
+                seq = add_to_history(None, None, thought_text, source=channel_source)
                 if delivered is False:
                     try:
                         from utils.message_history import mark_delivery_failed
@@ -1699,7 +1973,7 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
             # 抑制计数已在本轮开头推进（见 _decay_inhibition），不再在轮末衰减：
             # 放在这里时，“跳过本轮”的分支会直接 continue，衰减永远走不到。
             # ============================
-            await asyncio.sleep(3)
+            await _nap(3)
 
             # ============================
             # 阶段6：热记忆下沉交给 HotSetPlanner + MemoryWriter
@@ -1716,4 +1990,7 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
             await asyncio.sleep(10)
 
     _cognitive_running = False
+    with _wake_lock:
+        _wake_loop = None
+        _wake_event = None
     append_log("[认知循环] 已退出")
