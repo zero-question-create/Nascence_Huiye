@@ -22,10 +22,12 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import queue
 import shutil
 import sys
 import threading
+import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -79,6 +81,14 @@ def _setup_logging() -> None:
     root.setLevel(logging.INFO)
     root.handlers.clear()
     root.addHandler(handler)
+    # 嵌入式 Web 面板通过事件总线实时显示日志（仍然只写文件，不打印到终端）。
+    try:
+        from panel_runtime import SignalLogHandler
+        signal_handler = SignalLogHandler()
+        signal_handler.setFormatter(formatter)
+        root.addHandler(signal_handler)
+    except Exception:
+        pass
 
 
 class _OutputRouter(io.TextIOBase):
@@ -146,6 +156,7 @@ class ChatConsole:
         self._proxy = None
         self._router = None
         self._closed = False
+        self._stop_event = threading.Event()
 
     # ---------- 初始化 ----------
     def setup(self):
@@ -229,13 +240,39 @@ class ChatConsole:
                 self._write_console(payload)
 
     # ---------- 输入 ----------
+    def stop_requested(self) -> bool:
+        return self._stop_event.is_set()
+
+    def supports_async_stop(self) -> bool:
+        """输入层能否被其它线程立即打断（prompt_toolkit 可以，input() 不行）。"""
+        return self._mode == "prompt_toolkit" and self._session is not None
+
+    def request_stop(self):
+        """控制面板关闭时调用：让终端聊天尽快退出。"""
+        self._stop_event.set()
+        session = self._session
+        if session is None:
+            return
+        try:
+            app = session.app
+            loop = getattr(app, "loop", None)
+            if loop is not None:
+                loop.call_soon_threadsafe(lambda: app.exit(exception=EOFError))
+            else:
+                app.exit(exception=EOFError)
+        except Exception:
+            logging.getLogger(__name__).exception("停止终端输入失败")
+
     def read_line(self):
+        if self._stop_event.is_set():
+            return None
         with self._lock:
             self._reading = True
         try:
             if self._mode == "prompt_toolkit":
                 try:
-                    return self._session.prompt(USER_PROMPT)
+                    line = self._session.prompt(USER_PROMPT)
+                    return None if self._stop_event.is_set() else line
                 except (EOFError, KeyboardInterrupt):
                     return None
                 except Exception:
@@ -247,7 +284,8 @@ class ChatConsole:
                     self._mode = "plain"
             self._write_console(USER_PROMPT)
             try:
-                return input()
+                line = input()
+                return None if self._stop_event.is_set() else line
             except (EOFError, KeyboardInterrupt):
                 return None
         finally:
@@ -280,6 +318,13 @@ class ChatConsole:
             except Exception:
                 pass
             self._router = None
+
+
+def _shutdown_runtime(runtime) -> None:
+    """关停本地运行时（Ollama 由 Runtime 统一关闭，不留下孤立进程）。"""
+    if runtime is None:
+        return
+    runtime.shutdown()
 
 
 class _StatusLine:
@@ -375,16 +420,65 @@ def run() -> int:
     status.update(f"{BOT_NAME}正在准备…")
 
     runtime = None
+    panel_server = None
+    # 主线程已经在正常关停时，面板停止回调不要再触发“强制退出”线程，
+    # 否则 os._exit 会抢在 stop_default_workers 之前结束进程，留下写者孤儿。
+    stopping = threading.Event()
     channel = LocalChatChannel(console)
     try:
         from panel_runtime import RUNTIME
         from utils.event_bus import BUS
+        from web_panel import start_embedded_server
 
         runtime = RUNTIME
 
         def _on_stage(text, done=False):
             if not done:
                 status.update(f"{BOT_NAME}正在{text}…")
+
+        def _on_panel_shutdown():
+            """面板点了关闭：终端也要一起退出（一套系统）。"""
+            if stopping.is_set():
+                return
+            console.request_stop()
+            if not console.supports_async_stop():
+                # 普通 input() 无法从其它线程打断；面板关停后兜底结束进程。
+                def _force_exit():
+                    time.sleep(1.0)
+                    if stopping.is_set():
+                        return
+                    try:
+                        _shutdown_runtime(runtime)
+                    except Exception:
+                        pass
+                    try:
+                        from core.memory_writer import stop_default_workers
+                        stop_default_workers()
+                    except Exception:
+                        pass
+                    try:
+                        console.close()
+                    except Exception:
+                        pass
+                    os._exit(0)
+
+                threading.Thread(target=_force_exit, name="CLIForceExit", daemon=True).start()
+
+        # 先把面板建起来（与终端共用同一个 Runtime/认知循环），再初始化核心。
+        # 若已有面板在运行，说明系统已存在；终端不再另起一套。
+        panel_server, panel_error = start_embedded_server(on_shutdown=_on_panel_shutdown)
+        if panel_server is None:
+            status.clear()
+            if panel_error == "already_running":
+                console.write_console_direct(
+                    "控制面板已在运行（终端与面板共用一套系统）。"
+                    "请直接使用现有面板，或先关闭它再启动终端聊天。\n"
+                )
+            else:
+                console.write_console_direct(f"控制面板启动失败：{panel_error}\n")
+            console.close()
+            return 2
+        status.update(f"{BOT_NAME}正在准备… 控制面板：{panel_server.url}")
 
         try:
             BUS.stage.connect(_on_stage)
@@ -406,9 +500,14 @@ def run() -> int:
             pass
     except KeyboardInterrupt:
         status.clear()
+        stopping.set()
         try:
-            if runtime is not None:
-                runtime.shutdown()
+            if panel_server is not None:
+                panel_server.stop()
+        except Exception:
+            pass
+        try:
+            _shutdown_runtime(runtime)
         except Exception:
             pass
         console.close()
@@ -417,9 +516,14 @@ def run() -> int:
         logging.getLogger(__name__).exception("本地聊天启动失败")
         status.clear()
         console.write_console_direct(f"启动失败：{e}（详情见 run/logs/cli.log）\n")
+        stopping.set()
         try:
-            if runtime is not None:
-                runtime.shutdown()
+            if panel_server is not None:
+                panel_server.stop()
+        except Exception:
+            pass
+        try:
+            _shutdown_runtime(runtime)
         except Exception:
             pass
         console.close()
@@ -451,6 +555,7 @@ def run() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        stopping.set()
         stop_event.set()
         work_queue.put(None)
         worker.join(timeout=10.0)
@@ -464,7 +569,12 @@ def run() -> int:
 
         status.update("正在保存…")
         try:
-            runtime.shutdown()
+            if panel_server is not None:
+                panel_server.stop()
+        except Exception:
+            logging.getLogger(__name__).exception("关闭嵌入式控制面板失败")
+        try:
+            _shutdown_runtime(runtime)
         except Exception:
             logging.getLogger(__name__).exception("关停保存失败")
         try:

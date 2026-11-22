@@ -71,7 +71,9 @@ class ChatPipelineTest(unittest.TestCase):
             inj_chat.call_args[0][0],
             ["你告诉我，今天很累", "你希望我早点休息"],
         )
-        add_hist.assert_called_once_with("你", "今天很累，想早点休息", "CLI")
+        add_hist.assert_called_once_with(
+            "你", "今天很累，想早点休息", None, source="CLI"
+        )
         set_state.assert_called_once()
         self.assertEqual(result["memory_ids"], ["m1", "m2"])
 
@@ -121,16 +123,20 @@ class ChatMessageChannelTest(unittest.TestCase):
         self.assertFalse(C._has_pending_chat())
         self.assertEqual(C._consume_chat_messages(), [])
 
-    def test_local_channel_wins_only_without_open_app(self):
+    def test_local_channel_wins_without_touching_plugins(self):
         class FakeChannel:
             local_chat = True
 
         channel = FakeChannel()
-        with patch.object(C.APP_CONTEXT, "any_app_open", return_value=False):
-            C.set_local_channel(channel)
+        C.set_local_channel(channel)
+        # 本地聊天模式直接返回本地通道，不能去查软件/插件状态
+        with patch.object(C.APP_CONTEXT, "any_app_open",
+                          side_effect=AssertionError("本地聊天不应检查插件")):
             self.assertIs(C._round_channel(), channel)
             self.assertTrue(C.is_local_chat_active())
 
+        # 注销后恢复原有优先级：打开软件时跟随软件通道
+        C.set_local_channel(None)
         app_channel = object()
         with patch.object(C.APP_CONTEXT, "any_app_open", return_value=True), \
              patch.object(C.APP_CONTEXT, "current_channel", return_value=app_channel):
@@ -381,26 +387,37 @@ class CognitiveLoopLocalChatTest(unittest.TestCase):
             C._wake_cognitive_loop()
             await asyncio.wait_for(task, timeout=5.0)
 
-        with patch.object(C, "BehaviorEngine", FakeBehavior), \
-             patch.object(C, "_run_action_decision", fake_action), \
-             patch.object(C, "create_memory", return_value="reply-mem"), \
-             patch.object(C, "retrieve_by_concept", return_value=([], [], False)), \
-             patch.object(C, "retrieve_and_diffuse", return_value=[]), \
-             patch.object(C, "_pick_seed_text", return_value=None), \
-             patch.object(C, "append_log"), \
-             patch.object(C.OUTPUT_GUARD, "is_repeat", return_value=False), \
-             patch.object(C.OUTPUT_GUARD, "add"), \
-             patch.object(C.APP_CONTEXT, "refresh"), \
-             patch.object(C.APP_CONTEXT, "has_context", return_value=False), \
-             patch.object(C.APP_CONTEXT, "any_app_open", return_value=False), \
-             patch.object(C.APP_CONTEXT, "snapshot", return_value=[]), \
-             patch.object(C.APP_CONTEXT, "latest_line", return_value=""), \
-             patch.object(C.BIORHYTHM, "tick"), \
-             patch.object(C.BIORHYTHM, "is_asleep", return_value=False), \
-             patch.object(C.BIORHYTHM, "body_state_text", return_value=None), \
-             patch("core.llm_interface.add_to_history"), \
-             patch("core.concept_store.append_member", return_value=True), \
-             patch("core.concept_store.get_last_concept_id", return_value=None):
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            patches = [
+                patch.object(C, "BehaviorEngine", FakeBehavior),
+                patch.object(C, "_run_action_decision", fake_action),
+                patch.object(C, "create_memory", return_value="reply-mem"),
+                patch.object(C, "retrieve_by_concept", return_value=([], [], False)),
+                patch.object(C, "retrieve_and_diffuse", return_value=[]),
+                patch.object(C, "_pick_seed_text", return_value=None),
+                patch.object(C, "append_log"),
+                patch.object(C.OUTPUT_GUARD, "is_repeat", return_value=False),
+                patch.object(C.OUTPUT_GUARD, "add"),
+                patch.object(C.APP_CONTEXT, "refresh",
+                             side_effect=AssertionError("本地聊天不应刷新插件状态")),
+                patch.object(C.APP_CONTEXT, "has_context", return_value=False),
+                patch.object(C.APP_CONTEXT, "any_app_open",
+                             side_effect=AssertionError("本地聊天不应检查插件")),
+                patch.object(C.APP_CONTEXT, "current_plugin",
+                             side_effect=AssertionError("本地聊天不应读取插件")),
+                patch.object(C.APP_CONTEXT, "snapshot", return_value=[]),
+                patch.object(C.APP_CONTEXT, "latest_line", return_value=""),
+                patch.object(C.BIORHYTHM, "tick"),
+                patch.object(C.BIORHYTHM, "is_asleep", return_value=False),
+                patch.object(C.BIORHYTHM, "body_state_text", return_value=None),
+                patch("core.llm_interface.add_to_history"),
+                patch("core.concept_store.append_member", return_value=True),
+                patch("core.concept_store.get_last_concept_id", return_value=None),
+            ]
+            for item in patches:
+                stack.enter_context(item)
             asyncio.run(scenario())
 
         self.assertEqual(channel.sent, ["我在呢"])
@@ -408,6 +425,23 @@ class CognitiveLoopLocalChatTest(unittest.TestCase):
             any("在吗" in p for p in captured.get("pinned", [])),
             f"用户刚说的话应作为 pinned 记忆进入本轮，实际: {captured.get('pinned')}",
         )
+
+
+class RuntimeShutdownTest(unittest.TestCase):
+    def test_shutdown_always_stops_runtime(self):
+        from core.cli_chat import _shutdown_runtime
+
+        class FakeRuntime:
+            def __init__(self):
+                self.stopped = False
+
+            def shutdown(self):
+                self.stopped = True
+
+        runtime = FakeRuntime()
+        _shutdown_runtime(runtime)
+        self.assertTrue(runtime.stopped)
+        self.assertFalse(hasattr(runtime, "keep_ollama"))
 
 
 if __name__ == "__main__":

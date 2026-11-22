@@ -134,9 +134,10 @@ PAGE_HTML = r"""<!DOCTYPE html>
   #topbar{position:sticky;top:0;z-index:60;height:56px;padding:0 18px;display:flex;
            align-items:center;gap:12px;background:var(--menu-bg);
            border-bottom:1px solid var(--border);flex-wrap:nowrap}
-  .topbar-left{display:flex;align-items:center;gap:10px;flex:1;min-width:0}
-  .topbar-center{display:flex;align-items:center;justify-content:center;flex-shrink:0}
-  .topbar-right{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex:1;min-width:0}
+  .topbar-left{display:flex;align-items:center;gap:10px;flex:0 0 auto;min-width:0}
+  .topbar-center{display:flex;align-items:center;justify-content:center;flex:1 1 auto;min-width:0;overflow-x:auto;scrollbar-width:none}
+  .topbar-center::-webkit-scrollbar{display:none}
+  .topbar-right{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex:0 0 auto;min-width:0}
   .brand-logo{width:28px;height:28px;flex:none;display:flex;align-items:center;justify-content:center;
               background:linear-gradient(135deg,#1c1c1c 0%,#8a8a8a 55%,#ffffff 100%);
               color:#fff;font-size:16px;text-shadow:0 0 3px rgba(0,0,0,.5)}
@@ -236,6 +237,15 @@ PAGE_HTML = r"""<!DOCTYPE html>
     main{padding:14px 12px 30px}
     .update-box{min-width:0;width:88vw}
   }
+.task-card{border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:10px;background:var(--surface);cursor:pointer}
+.task-head{display:flex;justify-content:space-between;gap:8px;align-items:center}
+.task-meta{color:var(--muted);font-size:12px;margin-top:6px;word-break:break-word}
+.task-events{display:none;margin-top:10px;border-top:1px dashed var(--border);padding-top:8px;max-height:300px;overflow:auto;font-size:12px}
+.task-card.open .task-events{display:block}
+.task-event{display:grid;grid-template-columns:62px 1fr;gap:8px;padding:3px 0;border-bottom:1px solid var(--border)}
+.task-event .t{color:var(--muted)}
+.task-state{font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--border);white-space:nowrap}
+.task-state.done{color:#5bd18b}.task-state.running{color:#6aa9ff}.task-state.still_trying{color:#e2b93b}.task-state.failed{color:#ff6b6b}
 </style>
 </head>
 <body class="light-mode">
@@ -867,6 +877,133 @@ async function saveCommunityConfig(){
   }catch(e){ toast('保存失败：' + e.message); }
 }
 
+// 插件自述的独立页面：核心只按 kind 通用渲染，不写死任何插件
+let pluginPagesSignature = '';
+let activePluginPage = '';
+
+function activatePluginPage(key, page, section){
+  document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+  const btn = document.querySelector(`nav button[data-page="${key}"]`);
+  if(btn) btn.classList.add('active');
+  if(section) section.classList.add('active');
+  activePluginPage = key;
+  if(page && section) loadPluginPageData(page, section);
+}
+
+async function loadPluginPages(){
+  let pages = [];
+  try{
+    const r = await fetch('/api/panel/pages');
+    const d = await r.json();
+    if(d.ok) pages = d.pages || [];
+  }catch(e){ pages = []; }
+  const signature = JSON.stringify(pages);
+  if(signature === pluginPagesSignature) return;
+  pluginPagesSignature = signature;
+
+  document.querySelectorAll('nav button[data-plugin-page]').forEach(b => b.remove());
+  document.querySelectorAll('section[data-plugin-page]').forEach(s => s.remove());
+  const nav = $('nav');
+  const main = document.querySelector('main');
+  const anchor = nav ? nav.querySelector('button[data-page="logs"]') : null;
+
+  pages.forEach((page, index) => {
+    const key = 'plugin-' + page.plugin_id + '-' + page.id;
+    if(nav){
+      const btn = document.createElement('button');
+      btn.dataset.page = key;
+      btn.dataset.pluginPage = '1';
+      btn.textContent = page.label || page.id;
+      nav.insertBefore(btn, anchor || null);
+      btn.onclick = () => activatePluginPage(key, page, document.getElementById('page-' + key));
+    }
+    if(!main) return;
+    const section = document.createElement('section');
+    section.className = 'page';
+    section.id = 'page-' + key;
+    section.dataset.pluginPage = '1';
+    section.innerHTML =
+      '<div class="panel">' +
+        '<div class="row" style="justify-content:space-between">' +
+          '<h3 style="margin:0">' + escHtml(page.title || page.label || page.id) + '</h3>' +
+          '<button class="act sec" data-refresh="1">刷新</button>' +
+        '</div>' +
+        '<div class="hint">' + escHtml(page.description || '') + '</div>' +
+        '<div class="plugin-page-body" style="margin-top:12px"><div class="hint">加载中…</div></div>' +
+      '</div>';
+    main.appendChild(section);
+    const refresh = section.querySelector('[data-refresh]');
+    if(refresh) refresh.onclick = () => loadPluginPageData(page, section);
+  });
+
+  if(activePluginPage){
+    const activeBtn = document.querySelector(`nav button[data-page="${activePluginPage}"]`);
+    if(activeBtn) activeBtn.click();
+    else {
+      activePluginPage = '';
+      const overview = document.querySelector('nav button[data-page="overview"]');
+      if(overview) overview.click();
+    }
+  }
+}
+
+async function loadPluginPageData(page, section){
+  if(!page || !section) return;
+  const body = section.querySelector('.plugin-page-body');
+  if(!body) return;
+  if(page.kind === 'iframe' && page.url){
+    body.innerHTML = '<iframe src="' + escHtml(page.url) + '" style="width:100%;height:70vh;border:1px solid var(--border);background:var(--surface)"></iframe>';
+    return;
+  }
+  if(page.kind === 'html' && page.html){
+    body.innerHTML = String(page.html);
+    return;
+  }
+  if(page.kind !== 'cards'){
+    body.innerHTML = '<pre class="hint" style="white-space:pre-wrap">' + escHtml(JSON.stringify(page, null, 2)) + '</pre>';
+    return;
+  }
+  body.innerHTML = '<div class="hint">加载中…</div>';
+  try{
+    const base = page.api || ('/api/plugin/page?plugin=' + encodeURIComponent(page.plugin_id) + '&page=' + encodeURIComponent(page.id));
+    const joiner = base.includes('?') ? '&' : '?';
+    const r = await fetch(base + joiner + 'limit=30');
+    const d = await r.json();
+    if(!d.ok){ body.innerHTML = '<div class="hint">加载失败：' + escHtml(d.error || '未知错误') + '</div>'; return; }
+    const itemsKey = page.items_key || 'items';
+    const items = (d.data && d.data[itemsKey]) || d[itemsKey] || [];
+    if(!items.length){ body.innerHTML = '<div class="hint">' + escHtml(page.empty || '暂无内容') + '</div>'; return; }
+    const card = page.card || {};
+    const titleKey = card.title || 'title';
+    const stateKey = card.state || 'state';
+    const detailsKey = card.details_key || 'details';
+    const detailFields = card.detail_fields || [];
+    body.innerHTML = items.map(item => {
+      const meta = (card.meta || []).map(field => {
+        if(typeof field === 'string') return escHtml(item[field] ?? '');
+        const value = item[field.key];
+        if(value === undefined || value === null || value === '') return '';
+        return escHtml((field.label || '') + (field.label ? ' ' : '') + value + (field.suffix || ''));
+      }).filter(Boolean).join(' · ');
+      const details = (item[detailsKey] || []).slice(-120).map(row => {
+        const text = detailFields.map(key => escHtml(row[key] ?? '')).filter(Boolean).join(' ');
+        return '<div class="task-event"><span>' + text + '</span></div>';
+      }).join('');
+      return '<div class="task-card">' +
+        '<div class="task-head"><b>' + escHtml(item[titleKey] || item.id || '') + '</b>' +
+        '<span class="task-state ' + escHtml(item[stateKey] || '') + '">' + escHtml(item[stateKey] || 'unknown') + '</span></div>' +
+        '<div class="task-meta">' + meta + '</div>' +
+        '<div class="task-events">' + (details || '<div class="hint">没有详情</div>') + '</div></div>';
+    }).join('');
+    body.querySelectorAll('.task-card').forEach(cardEl => {
+      cardEl.onclick = () => cardEl.classList.toggle('open');
+    });
+  }catch(e){
+    body.innerHTML = '<div class="hint">加载失败：' + escHtml(e.message) + '</div>';
+  }
+}
+
 // 页签切换
 document.querySelectorAll('nav button').forEach(btn=>{
   btn.onclick = () => {
@@ -874,6 +1011,7 @@ document.querySelectorAll('nav button').forEach(btn=>{
     document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
     btn.classList.add('active');
     $('page-'+btn.dataset.page).classList.add('active');
+    activePluginPage = btn.dataset.pluginPage ? btn.dataset.page : '';
   };
 });
 
@@ -1134,6 +1272,7 @@ async function loadPlugins(){
       cfgList.innerHTML = '<div class="hint">未发现插件</div>';
     }
   }catch(e){ toast('插件配置读取失败：' + e.message); }
+  await loadPluginPages();
 }
 async function refreshPluginRunning(){
   // 只更新运行状态与按钮，不重建列表，避免打断点击。
@@ -1154,6 +1293,7 @@ async function refreshPluginRunning(){
       }
     }
   }catch(e){ /* 轮询失败忽略 */ }
+  await loadPluginPages();
 }
 async function pluginAction(id, action){
   if(action === 'start'){
@@ -1721,9 +1861,12 @@ connectWS();
 refreshStats();
 loadConfig();
 loadPlugins();
+loadPluginPages();
 loadCommunityConfig();
 loadCommunity(false);
 setInterval(refreshStats, 500);
+// 插件页签随插件运行状态出现/消失（签名不变时不重建）。
+setInterval(loadPluginPages, 2000);
 // 插件页显示时轮询运行状态：自动启动/初始化完成后按钮会自动变成“停止”。
 setInterval(() => {
   const page = $('page-plugins');

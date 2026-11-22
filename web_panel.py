@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import hmac
 import ipaddress
+import json
 import logging
 import os
 import signal
@@ -299,6 +300,51 @@ async def handle_stats(request):
     loop = asyncio.get_running_loop()
     data = await loop.run_in_executor(None, _collect_stats)
     return web.json_response(data)
+
+
+def _collect_panel_pages() -> list:
+    from plugins import registry
+
+    return registry.panel_pages()
+
+
+async def handle_panel_pages(request):
+    """所有正在运行插件自述的独立页面。"""
+    loop = asyncio.get_running_loop()
+    try:
+        pages = await loop.run_in_executor(None, _collect_panel_pages)
+        return web.json_response({"ok": True, "pages": pages})
+    except Exception as e:
+        return web.json_response({"ok": False, "error": panel.format_error(str(e))}, status=500)
+
+
+def _collect_plugin_page(plugin_id: str, page_id: str, query: dict) -> dict:
+    from plugins import registry
+
+    return registry.panel_page_data(plugin_id, page_id, query)
+
+
+async def handle_plugin_page(request):
+    """插件独立页面数据；核心面板不关心页面内容来自哪个插件。"""
+    plugin_id = str(request.query.get("plugin") or "").strip()
+    page_id = str(request.query.get("page") or "").strip()
+    if not plugin_id or not page_id:
+        return web.json_response({"ok": False, "error": "缺少 plugin/page 参数"}, status=400)
+    query = {key: value for key, value in request.query.items()}
+    loop = asyncio.get_running_loop()
+    try:
+        result = await loop.run_in_executor(
+            None, _collect_plugin_page, plugin_id, page_id, query
+        )
+        if not isinstance(result, dict):
+            result = {"ok": False, "error": "页面没有返回数据"}
+        result.setdefault("plugin", plugin_id)
+        result.setdefault("page", page_id)
+        return web.json_response(result, status=200 if result.get("ok") else 400)
+    except Exception as e:
+        return web.json_response(
+            {"ok": False, "error": panel.format_error(str(e))}, status=500
+        )
 
 
 async def handle_config_get(request):
@@ -817,6 +863,11 @@ async def handle_restart(request):
     denied = _community_guard(request)
     if denied is not None:
         return denied
+    if request.app.get("embedded"):
+        return web.json_response(
+            {"ok": False, "error": "终端聊天模式与面板共用一套进程，请退出终端后重新启动"},
+            status=400,
+        )
     try:
         request.app["restart_event"] = True
 
@@ -944,6 +995,8 @@ def _build_app():
     app.router.add_get("/", handle_index)
     app.router.add_get("/favicon.ico", handle_favicon)
     app.router.add_get("/api/stats", handle_stats)
+    app.router.add_get("/api/panel/pages", handle_panel_pages)
+    app.router.add_get("/api/plugin/page", handle_plugin_page)
     app.router.add_get("/api/config", handle_config_get)
     app.router.add_post("/api/config", handle_config_post)
     app.router.add_post("/api/qq/start", handle_qq_start)
@@ -973,6 +1026,148 @@ def _build_app():
     return app
 
 
+def _panel_url(host: str, port: int) -> str:
+    """把监听地址转换成浏览器可访问的 URL。"""
+    probe_host = host
+    if not probe_host or probe_host in ("0.0.0.0", "::", "::0"):
+        probe_host = "127.0.0.1"
+    return f"http://{probe_host}:{port}"
+
+
+def _existing_panel_ready(host: str, port: int) -> bool:
+    """已有面板进程时，确认它真的在提供 HTTP 服务。"""
+    import urllib.request
+
+    url = _panel_url(host, port) + "/api/stats"
+    try:
+        with urllib.request.urlopen(url, timeout=2.0) as response:
+            return 200 <= int(getattr(response, "status", 0)) < 500
+    except Exception:
+        return False
+
+
+class EmbeddedPanelServer:
+    """在终端聊天进程内启动 Web 控制面板（共享同一个 Runtime）。
+
+    终端与面板是一套系统：面板关闭会通知终端退出，终端退出也会关闭面板。
+    本类不负责核心初始化，也不在关停时直接 shutdown Runtime——顺序由
+    CLI 统一处理（先停输入线程，再停认知循环/落盘/Ollama），避免竞态。
+    """
+
+    def __init__(self, host: str, port: int, on_shutdown=None):
+        self.host = host
+        self.port = int(port)
+        self.on_shutdown = on_shutdown
+        self.url = _panel_url(host, self.port)
+        self.lock = None
+        self.loop = None
+        self.thread = None
+        self.app = None
+        self.error = None
+        self.ready = threading.Event()
+        self.stop_event = threading.Event()
+
+    def start(self, timeout: float = 20.0) -> tuple[bool, str]:
+        self.lock = panel.acquire_panel_lock()
+        if self.lock is None:
+            return False, "already_running"
+        self.thread = threading.Thread(
+            target=self._run, name="EmbeddedWebPanel", daemon=True
+        )
+        self.thread.start()
+        if not self.ready.wait(timeout):
+            self.stop()
+            return False, "timeout"
+        if self.error is not None:
+            message = str(self.error)
+            self.stop()
+            return False, message
+        return True, ""
+
+    def _run(self):
+        try:
+            self.loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self.loop)
+            self.loop.run_until_complete(self._main())
+        except Exception as e:
+            self.error = e
+            self.ready.set()
+            logging.getLogger("WebPanel").exception("嵌入式控制面板异常退出")
+        finally:
+            try:
+                if self.loop is not None:
+                    self.loop.close()
+            except Exception:
+                pass
+
+    async def _main(self):
+        app = _build_app()
+        self.app = app
+        app["stop_event"] = self.stop_event
+        app["restart_event"] = False
+        app["panel_lock"] = self.lock
+        app["embedded"] = True
+
+        runner = web.AppRunner(app, shutdown_timeout=3)
+        await runner.setup()
+        site = web.TCPSite(runner, self.host, self.port)
+        try:
+            await site.start()
+        except Exception:
+            await runner.cleanup()
+            raise
+        HUB.bind_loop(asyncio.get_running_loop())
+        logging.getLogger("WebPanel").info(
+            "嵌入式控制面板已启动：%s（与终端共享认知循环）", self.url
+        )
+        self.ready.set()
+
+        while not self.stop_event.is_set():
+            await asyncio.sleep(0.3)
+
+        logging.getLogger("WebPanel").info("嵌入式控制面板正在关闭…")
+        HUB.notify({"type": "shutdown"})
+        try:
+            await site.stop()
+        except Exception:
+            pass
+        HUB.close_all()
+        await asyncio.sleep(0.2)
+        await runner.cleanup()
+        if self.on_shutdown is not None:
+            try:
+                self.on_shutdown()
+            except Exception:
+                logging.getLogger("WebPanel").exception("通知终端退出失败")
+        logging.getLogger("WebPanel").info("嵌入式控制面板已退出")
+
+    def stop(self, timeout: float = 30.0):
+        self.stop_event.set()
+        if self.thread is not None and self.thread.is_alive():
+            self.thread.join(timeout=timeout)
+        if self.lock is not None:
+            try:
+                panel.release_panel_lock(self.lock)
+            except Exception:
+                pass
+            self.lock = None
+
+
+def start_embedded_server(host=None, port=None, on_shutdown=None):
+    """按面板配置启动嵌入式 Web 面板；返回 (server, error_text)。"""
+    cfg = panel.load_panel_config()
+    if host is None:
+        host = str(cfg.get("panel_host") or "127.0.0.1")
+    if port is None:
+        try:
+            port = int(cfg.get("panel_port") or 32123)
+        except (TypeError, ValueError):
+            port = 32123
+    server = EmbeddedPanelServer(host, port, on_shutdown=on_shutdown)
+    ok, error = server.start()
+    return (server if ok else None), error
+
+
 def run(host=None, port=None, open_browser=False):
     """启动 Web 面板（阻塞）。插件服务在独立线程里运行，不受面板开关影响。"""
     panel.configure_logging()
@@ -990,8 +1185,30 @@ def run(host=None, port=None, open_browser=False):
 
     lock = panel.acquire_panel_lock()
     if lock is None:
-        print("控制面板已经在运行，请先关闭旧的面板（桌面或 Web）后再启动。",
-              file=sys.__stderr__)
+        # 已有面板在运行：如果它能正常响应，直接复用并把浏览器指过去，
+        # 不再让用户看到“控制面板无法连接/已经在运行”的死路。
+        reuse_port = port
+        if not _existing_panel_ready(host, port):
+            try:
+                configured = int(panel.load_panel_config().get("panel_port") or 32123)
+            except (TypeError, ValueError):
+                configured = 32123
+            if configured != port and _existing_panel_ready(host, configured):
+                reuse_port = configured
+        if _existing_panel_ready(host, reuse_port):
+            url = _panel_url(host, reuse_port)
+            print(f"控制面板已在运行，已复用现有实例：{url}", file=sys.__stderr__)
+            if open_browser:
+                try:
+                    webbrowser.open(url)
+                except Exception:
+                    pass
+            return 0
+        print(
+            "检测到控制面板进程仍持有单实例锁，但端口没有响应。"
+            "请先关闭卡住的旧面板（或结束对应 Python 进程）后再启动。",
+            file=sys.__stderr__,
+        )
         return 2
 
     app = _build_app()

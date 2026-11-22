@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from plugins.desktop import desktop_operator
@@ -14,16 +15,103 @@ class FakePlugin:
     def on_progress(self, text):
         self.last_progress = text
 
+    def _find_app_window(self, name, prefer=""):
+        return 0
+
 
 class FakeBackend:
+    def __init__(self):
+        self.clicked = []
+
     def apps(self):
         return {}
 
     def element_info(self, ref):
         return {"ok": True, "ref": ref, "role": "Button", "name": "同一个按钮"}
 
+    def click(self, ref):
+        self.clicked.append(ref)
+        return {"ok": True, "ref": ref, "via": "invoke"}
+
 
 class DesktopOperatorValveTest(unittest.TestCase):
+    def test_aci_id_resolves_to_ref(self):
+        actions = [
+            '{"action":"click","id":"e1"}',
+            '{"action":"done","summary":"完成"}',
+        ]
+        captured = []
+        backend = FakeBackend()
+
+        fake_snap = {
+            "ok": True, "hwnd": 1, "title": "测试窗口", "nodes": 2,
+            "text": 'r1 Button "发送" actions=invoke',
+            "changed": None, "diff": "",
+            "elements": [{
+                "ref": "r1", "role": "Button", "name": "发送", "value": "",
+                "actions": ["invoke"], "automation_id": "", "bounds": [1, 2, 3, 4],
+                "enabled": True, "depth": 1,
+            }],
+        }
+
+        def fake_call(messages, **kwargs):
+            captured.append(messages)
+            return actions.pop(0)
+
+        with mock.patch.object(desktop_operator, "call_api_thinking", side_effect=fake_call), \
+             mock.patch.object(desktop_operator, "_snapshot", return_value=fake_snap), \
+             mock.patch.object(desktop_operator.uia, "backend", return_value=backend):
+            result = desktop_operator.run_task(
+                FakePlugin(), "测试 ACI", goal_id="test_aci_goal",
+            )
+
+        self.assertTrue(result.get("ok"))
+        self.assertEqual(backend.clicked, ["r1"])
+        self.assertIn("界面摘要", captured[0][1]["content"])
+
+    def test_done_verification_rejects_missing_window(self):
+        actions = ['{"action":"done","summary":"完成"}'] * 3
+        fake_snap = {
+            "ok": True, "hwnd": 1, "text": "界面", "changed": None,
+            "diff": "", "nodes": 1, "elements": [],
+        }
+        with mock.patch.object(desktop_operator, "call_api_thinking",
+                               side_effect=actions), \
+             mock.patch.object(desktop_operator, "_snapshot",
+                               return_value=fake_snap), \
+             mock.patch.object(desktop_operator.uia, "backend",
+                               return_value=FakeBackend()):
+            result = desktop_operator.run_task(
+                FakePlugin(), "打开测试程序", goal_id="test_verify_goal",
+            )
+        self.assertFalse(result.get("ok"))
+        self.assertIn("验收", result.get("summary") or "")
+
+    def test_step_window_pauses_without_failing(self):
+        fake_snap = {
+            "ok": True, "hwnd": 1, "title": "测试窗口", "nodes": 2,
+            "text": 'r1 Button "发送" actions=invoke',
+            "changed": None, "diff": "",
+            "elements": [{
+                "ref": "r1", "role": "Button", "name": "发送", "value": "",
+                "actions": ["invoke"], "automation_id": "", "bounds": [1, 2, 3, 4],
+                "enabled": True, "depth": 1,
+            }],
+        }
+        goal = SimpleNamespace(step_window=1, deadline=60.0)
+        with mock.patch.object(desktop_operator, "call_api_thinking",
+                               return_value='{"action":"click","id":"e1"}'), \
+             mock.patch.object(desktop_operator, "_snapshot", return_value=fake_snap), \
+             mock.patch.object(desktop_operator.uia, "backend",
+                               return_value=FakeBackend()):
+            result = desktop_operator.run_task(
+                FakePlugin(), "测试暂停", goal_id="test_window_goal", goal=goal,
+            )
+        self.assertFalse(result.get("ok"))
+        self.assertTrue(result.get("pending"))
+        self.assertTrue(result.get("still_trying"))
+        self.assertIn("暂停", result.get("summary") or "")
+
     def test_repeated_click_without_change_is_blocked(self):
         actions = [
             '{"action":"click","ref":"r1"}',
@@ -33,7 +121,7 @@ class DesktopOperatorValveTest(unittest.TestCase):
         ]
         executed = []
 
-        def fake_execute(plugin, backend, action, window=0, prefer=""):
+        def fake_execute(plugin, backend, action, window=0, prefer="", registry=None):
             executed.append(action)
             return {"ok": True, "ref": action.get("ref"), "detail": "执行了"}
 

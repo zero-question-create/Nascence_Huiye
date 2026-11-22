@@ -125,7 +125,7 @@ def ingest_user_message(text: str, speaker: str = "你", source: str = "CLI",
     if merged_keywords:
         inject_keywords(merged_keywords, "cli_msg")
 
-    add_to_history(speaker, raw, source)
+    add_to_history(speaker, raw, None, source=source)
 
     return {
         "text": raw,

@@ -1,6 +1,7 @@
 import threading
 import time
 import unittest
+from unittest import mock
 
 from plugins.desktop.desktop_runtime import DesktopRuntime
 
@@ -14,10 +15,13 @@ class FakePlugin:
         self.started = threading.Event()
         self.gate = threading.Event()
 
-    def _run_task(self, task, context, goal_id="", cancel_event=None):
+    def _run_task(self, task, context, goal_id="", cancel_event=None,
+                  goal=None, progress_cb=None):
         self.calls.append((task, goal_id))
         self.started.set()
         self.gate.wait(3.0)
+        if cancel_event is not None and cancel_event.is_set():
+            return {"ok": False, "summary": "已取消", "cancelled": True, "lines": []}
         return {"ok": True, "summary": f"完成 {task}", "lines": []}
 
     def _mark_goal_running(self, goal_id):
@@ -28,6 +32,16 @@ class FakePlugin:
 
     def _push_overview(self):
         self.overview_ticks = getattr(self, "overview_ticks", 0) + 1
+
+
+class ProgressPlugin(FakePlugin):
+    def _run_task(self, task, context, goal_id="", cancel_event=None,
+                  goal=None, progress_cb=None):
+        self.calls.append((task, goal_id))
+        if progress_cb is not None:
+            progress_cb(1, "click", {"ok": True}, still_trying=True,
+                        summary="已经尝试 6 步，仍在继续；可以随时停止。")
+        return {"ok": True, "summary": "完成", "verified": True, "lines": []}
 
 
 class DesktopRuntimeTest(unittest.TestCase):
@@ -70,6 +84,50 @@ class DesktopRuntimeTest(unittest.TestCase):
         finally:
             plugin.gate.set()
             runtime.stop()
+
+    def test_duplicate_submit_returns_receipt(self):
+        plugin = FakePlugin()
+        runtime = DesktopRuntime(plugin, idle_interval=1.0)
+        runtime.start()
+        try:
+            first = runtime.submit("整理一下窗口", "")
+            self.assertTrue(first.get("ok"))
+            self.assertTrue(plugin.started.wait(2.0))
+            same = runtime.submit("整理一下窗口", "")
+            self.assertTrue(same.get("ok"))
+            self.assertTrue(same.get("busy"))
+            self.assertTrue(same.get("duplicate"))
+            self.assertEqual(same.get("receipt", {}).get("goal_id"), first.get("goal_id"))
+            other = runtime.submit("打开记事本", "")
+            self.assertFalse(other.get("ok"))
+            self.assertTrue(other.get("busy"))
+            self.assertFalse(other.get("duplicate"))
+            plugin.gate.set()
+        finally:
+            plugin.gate.set()
+            runtime.stop()
+
+    def test_step_window_and_done_receipts(self):
+        plugin = ProgressPlugin()
+        runtime = DesktopRuntime(plugin, idle_interval=1.0)
+        receipts = []
+        with mock.patch("core.cognition.notify_action_receipt",
+                        side_effect=lambda item: receipts.append(dict(item))):
+            runtime.start()
+            try:
+                runtime.submit("做一件小事", "", step_window=6)
+                self.assertTrue(self.wait_until(lambda: bool(plugin.finished)))
+            finally:
+                plugin.gate.set()
+                runtime.stop()
+        states = [item.get("state") for item in receipts]
+        self.assertIn("accepted", states)
+        self.assertIn("running", states)
+        self.assertIn("still_trying", states)
+        self.assertIn("done", states)
+        done = next(item for item in receipts if item.get("state") == "done")
+        self.assertTrue(done.get("verified"))
+        self.assertFalse(done.get("can_stop"))
 
 
 if __name__ == "__main__":

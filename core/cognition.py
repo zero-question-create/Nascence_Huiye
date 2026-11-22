@@ -194,6 +194,53 @@ def _wake_cognitive_loop():
         pass
 
 
+def wake_cognitive_loop():
+    """公开版本：插件/动作运行时完成回执后调用。"""
+    _wake_cognitive_loop()
+
+
+def notify_action_receipt(receipt: dict) -> None:
+    """把动作循环状态写进软件上下文，并立即唤醒认知循环。
+
+    回执是“覆盖式状态”，同一 key 只保留最新一条，避免每步都追加。
+    """
+    receipt = receipt if isinstance(receipt, dict) else {}
+    state = str(receipt.get("state") or "").strip()
+    task = str(receipt.get("task") or "").strip()
+    step = receipt.get("step")
+    window = receipt.get("step_window")
+    elapsed = receipt.get("elapsed")
+    summary = str(receipt.get("summary") or "").strip()
+    can_stop = bool(receipt.get("can_stop", state not in ("done", "failed", "cancelled")))
+    parts = [f"[电脑回执] 状态={state or 'unknown'}"]
+    if task:
+        parts.append(f"任务={task[:80]}")
+    if step is not None:
+        parts.append(f"步数={step}" + (f"/{window}" if window else ""))
+    if elapsed is not None:
+        try:
+            parts.append(f"耗时={float(elapsed):.1f}s")
+        except (TypeError, ValueError):
+            pass
+    parts.append("可停止=" + ("是" if can_stop else "否"))
+    if receipt.get("verified"):
+        parts.append("已校验")
+    if summary:
+        parts.append(f"摘要={summary[:160]}")
+    text = "；".join(parts)
+    try:
+        APP_CONTEXT.remember_state("desktop_receipt", text)
+    except Exception:
+        pass
+    try:
+        from utils.event_bus import BUS
+
+        BUS.status.emit(text)
+    except Exception:
+        pass
+    _wake_cognitive_loop()
+
+
 def set_local_channel(channel):
     """注册/注销本地聊天通道（CLI 用）。
 
@@ -962,12 +1009,14 @@ def _emit_outbound(channel, text, kind: str = "text"):
 
 
 def _round_channel(default_channel=None):
-    """本轮行为通道：本地聊天室优先（没有打开软件时），否则跟随当前软件。
+    """本轮行为通道。
 
-    语言模型永远是全局 primary；这里只决定行为/发送落在哪个插件。
-    没有打开软件时，全局循环不给默认通道，因此不会主动发言；
-    CLI 注册了本地通道后，发言落在终端聊天室。
+    本地聊天室模式直接使用本地通道：终端只聊天，不实例化任何插件，
+    也不检查软件是否打开（CLI 不启动插件服务）。
+    非本地模式：打开软件时跟随当前软件，否则用调用方给的默认通道。
     """
+    if _local_chat_active and _local_channel is not None:
+        return _local_channel
     try:
         if APP_CONTEXT.any_app_open():
             return APP_CONTEXT.current_channel()
@@ -1110,6 +1159,10 @@ async def _run_action_decision(loop, thought_text, should_speak, talk_sent,
     if _graceful_stop:
         return None
 
+    # 本地聊天室只收发文字：不读软件状态、不实例化插件、不进入动作决策。
+    if channel is not None and getattr(channel, "local_chat", False):
+        return None
+
     if not action_enabled():
         return None
 
@@ -1118,12 +1171,6 @@ async def _run_action_decision(loop, thought_text, should_speak, talk_sent,
     from . import asset_library as ASSETS
     from .action_layer import note_enabled
     apps = APP_CONTEXT.prompt_state()
-    # 本地聊天室只收发文字：没有打开任何软件时，不把聊天内容带进
-    # “软件动作”决策，避免她在终端聊天时顺手开软件或翻收藏。
-    if (channel is not None
-            and getattr(channel, "local_chat", False)
-            and not any(app.get("open") for app in apps)):
-        return None
     open_apps = [app for app in apps if app.get("open")]
     # 行为模型只在有软件可用时参与；打开/退出软件由本地 AppRouter 负责。
     # “可动手”的工具型软件（电脑/虚拟桌面）不要求先打开：
@@ -1222,7 +1269,7 @@ async def _run_action_decision(loop, thought_text, should_speak, talk_sent,
     if action in APP_ACTIONS:
         valve_intent = None
         valve_state_token = ""
-        if action not in ("app_do", "send_clipboard"):
+        if action not in ("app_do", "send_clipboard", "cancel_desktop"):
             try:
                 valve_state_token = valve_state(*APP_CONTEXT.texts())
             except Exception:
@@ -1493,10 +1540,12 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
 
             # 软件状态每轮刷新：未打开时只留下“某软件有 N 条未读”的提醒；
             # 打开后由插件把对话内容作为 AppContext 条目送进来。
-            try:
-                APP_CONTEXT.refresh()
-            except Exception as e:
-                append_log(f"[认知循环] 刷新软件状态失败: {e}")
+            # 本地聊天室不碰插件：跳过刷新，避免实例化/轮询任何插件。
+            if not _local_chat_active:
+                try:
+                    APP_CONTEXT.refresh()
+                except Exception as e:
+                    append_log(f"[认知循环] 刷新软件状态失败: {e}")
 
             # 本地软件门控：打开/退出软件由本地层决定，不经过插件动作 LLM。
             # 打开后软件内容会立即进入 AppContext，供本轮语言思考使用。
@@ -1745,17 +1794,22 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
             # 本地检索/扩散已完成；最后一步“行为思考”始终使用全局语言模型。
             # 提示词只包含名字与记忆（见 core/behavior.py），不注入平台信息；
             # 插件不能覆盖语言模型，否则会破坏意识连续性。
-            app_plugin = APP_CONTEXT.current_plugin()
-            try:
-                fallback_reasoning = bool(
-                    app_plugin and app_plugin.action_include_reasoning()
-                )
-                include_reasoning = bool(
-                    APP_CONTEXT.any_app_open()
-                    and APP_CONTEXT.action_include_reasoning(fallback=fallback_reasoning)
-                )
-            except Exception:
+            if _local_chat_active:
+                # 本地聊天不实例化插件，动作模型参数自然也不参与。
+                app_plugin = None
                 include_reasoning = False
+            else:
+                app_plugin = APP_CONTEXT.current_plugin()
+                try:
+                    fallback_reasoning = bool(
+                        app_plugin and app_plugin.action_include_reasoning()
+                    )
+                    include_reasoning = bool(
+                        APP_CONTEXT.any_app_open()
+                        and APP_CONTEXT.action_include_reasoning(fallback=fallback_reasoning)
+                    )
+                except Exception:
+                    include_reasoning = False
 
             try:
                 result = await loop.run_in_executor(

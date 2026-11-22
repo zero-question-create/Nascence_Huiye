@@ -31,6 +31,7 @@ DEFAULT_PAGE_SIZE = 8    # 每页候选数量
 APP_ACTIONS = {
     "open_conversation", "read_earlier", "scroll_to_bottom",
     "close_conversation", "close_app", "app_do", "send_clipboard",
+    "cancel_desktop",
     # 插件自述动作（技能）也走 AppContext.execute 的统一分发。
     "screenshot", "bilibili_video", "read_media", "plugin_forge",
 }
@@ -151,6 +152,7 @@ def _system_prompt(has_apps: bool = False, extra_actions: dict = None) -> str:
             "- {\"action\":\"close_conversation\"}\n"
             "- {\"action\":\"close_app\"}\n"
             "- {\"action\":\"send_clipboard\"}\n"
+            "- {\"action\":\"cancel_desktop\"}\n"
             "- {\"action\":\"app_do\",\"task\":\"要它替我做的一件事\"}\n"
         )
     if extra_actions:
@@ -189,6 +191,8 @@ def _system_prompt(has_apps: bool = False, extra_actions: dict = None) -> str:
             "先等它结束，或者做别的。\n"
             "13. 只有用户明确要求“再做一次/再发一次/再翻一页/再点一下”时，"
             "才在该动作 JSON 里加 \"repeat_override\": true；只对这一次有效，不要自己加。\n"
+            "14. 电脑动作回执显示“可停止=是”，且用户明确说停下/别做了，"
+            "或这件事已经不需要继续时，用 cancel_desktop 停止当前动作。\n"
         )
     return "".join(parts)
 

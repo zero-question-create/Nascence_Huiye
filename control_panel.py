@@ -12,6 +12,7 @@ import os
 import signal
 import sys
 import traceback
+import webbrowser
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -79,6 +80,25 @@ from panel_runtime import (
 from utils.event_bus import BUS
 
 CHAT_VIEW_MAX_BLOCKS = 300        # 对话气泡上限
+
+
+def _running_web_panel_url() -> str:
+    """已有面板占用单实例锁时，找出可用的 Web 面板地址。"""
+    try:
+        port = int(load_panel_config().get("panel_port") or 32123)
+    except (TypeError, ValueError):
+        port = 32123
+    import urllib.request
+
+    for host in ("127.0.0.1", "localhost"):
+        url = f"http://{host}:{port}"
+        try:
+            with urllib.request.urlopen(url + "/api/stats", timeout=2.0) as response:
+                if 200 <= int(getattr(response, "status", 0)) < 500:
+                    return url
+        except Exception:
+            continue
+    return ""
 
 
 class WorkerSignals(QObject):
@@ -828,6 +848,16 @@ def main():
     os.makedirs(RUN_DIR, exist_ok=True)
     lock_file = acquire_panel_lock()
     if lock_file is None:
+        # 已有面板在运行。如果它是 Web 面板并且能响应，直接把浏览器指过去；
+        # 这样用户不会只看到“控制面板已经在运行”而不知道去哪里。
+        web_url = _running_web_panel_url()
+        if web_url:
+            print(f"控制面板已在运行，已打开现有 Web 面板：{web_url}", file=sys.__stderr__)
+            try:
+                webbrowser.open(web_url)
+            except Exception:
+                pass
+            return 0
         print("控制面板已经在运行，请关闭旧的面板（桌面或 Web）后再启动。", file=sys.__stderr__)
         return 2
     configure_logging()

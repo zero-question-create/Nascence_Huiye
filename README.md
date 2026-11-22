@@ -47,7 +47,7 @@ QQ 富消息配置：`qq_mini_program_max_chars`（小程序卡片解析后的�
 | QQ Bot | `python qq_bot.py` | 不经过面板直接接入 NapCat（兼容入口，实现在 `plugins/qq_napcat`） |
 | 命令行选择 | `start.bat` / `bash start.sh` | 菜单选择 CLI 或 QQ Bot，并自动启动 Ollama |
 
-本地聊天室（`python main.py`）会在后台启动全局认知循环：终端只显示 `你: …` 与 `辉夜: …`，运行日志写入 `run/logs/cli.log`，不会混进聊天；辉夜可以在你输入间隙主动发消息，输入 `exit` / `quit` 退出。首次使用请先安装依赖（含 `prompt_toolkit`），或直接运行 `start.bat` / `bash start.sh`。
+本地聊天室（`python main.py`）会在后台启动全局认知循环：终端只显示 `你: …` 与 `辉夜: …`，运行日志写入 `run/logs/cli.log`，不会混进聊天；辉夜可以在你输入间隙主动发消息，输入 `exit` / `quit` 退出。首次使用请先安装依赖（含 `prompt_toolkit`），或直接运行 `start.bat` / `bash start.sh`。 终端聊天默认不启动任何插件，并会在同一进程内托管 Web 控制面板（配置端口，默认 http://127.0.0.1:32123），面板与终端共享同一个认知循环。关闭终端或点面板里的“关闭”都会停止整个系统，Ollama 随系统一起退出，不会留下孤立进程。若检测到已有面板在运行，终端会提示先关闭现有面板，避免同时跑两套系统。
 
 Web 面板直接运行 `python web_panel.py` 亦可（从配置读取端口，默认 32123，亦支持 `--port` 临时指定）；`--open` 参数会在启动后自动打开浏览器。
 
@@ -180,8 +180,6 @@ Nascence_Huiye/
 - **浏览器**：`read_page(url)` 支持 `static`（本地抓取 + HTMLParser）与 `dynamic`（DeepSeek Fetch 形态的网页解析接口）；两种模式都会先用 LLM 概括，再写入短期记忆。供其他插件调用，不引入新依赖。
 - **预留插件**：`plugins/web`（网页/小程序）仍为接口占位。
 - **后续电脑控制**：`is_app=True` 的插件共用打开/状态/动作接口，未来“智能体直接控制电脑”可以作为同一套软件模型接入。
-
-详细契约与新增插件步骤见 [docs/插件架构.md](docs/插件架构.md)。
 
 ## 插件社区、技能与自建插件
 

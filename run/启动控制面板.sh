@@ -2,6 +2,10 @@
 
 set -e
 
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
+export LANG="${LANG:-C.UTF-8}"
+
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_DIR"
 

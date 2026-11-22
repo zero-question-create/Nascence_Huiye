@@ -13,21 +13,17 @@ build/
 venv/
 .venv/
 
-# 配置文件（只忽略敏感凭据，保留 API 读取类 + 示例框架）
-config/api_config.json
-config/plugins.json
-config/qq_manifest.json
-config/bilibili_credentials.json
-config/wechat_manifest.json
-config/desktop_apps.json
-config/skills.json
-config/plugins.lock.json
-config/__pycache__/
+# 配置文件：默认全忽略（本地凭据、清单、路径等一律不入库），
+# 只放行代码入口、插件引导清单和示例模板。
+config/*
+!config/api_config.py
+!config/constants.py
+!config/plugin_bootstrap.json
+!config/*.example.json
 
-# 运行数据（记忆、向量索引、日志等）
-data/__pycache__
-data/test
-data/notes
+# 运行数据（记忆、向量索引、笔记、插件锻造产物等）
+data/*
+!data/cold_start_prompts.py
 
 # 测试脚本（根目录临时脚本不入库；tests/ 下的正式测试入库）
 test_*.py
@@ -48,6 +44,7 @@ run/qt-plugins/
 run/lib/
 *.log
 debug.log
+*.lnk
 
 # IDE
 .vscode/
@@ -58,10 +55,11 @@ debug.log
 Thumbs.db
 
 # 环境变量
-.env
+.env*
+!.env.example
 
 # 本地工具/代理配置
 .zcode/
 
-# 本次修复实施记录（本地参考，不倒库）
-docs/本次修复实施记录.md
+# 本地文档（设计稿、实施记录等，仅保留在本地）
+docs/

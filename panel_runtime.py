@@ -349,6 +349,7 @@ class Runtime:
     def __init__(self):
         self.initialized = False
         self.ollama_process = None
+        self._ollama_job = None
         self.qq_thread = None
         self.qq_loop = None
         self.qq_task = None
@@ -362,6 +363,95 @@ class Runtime:
         self._shutdown_done = False
         # 面板模式负责插件生命周期；本地聊天室只初始化核心，不碰插件。
         self.manage_plugins = True
+
+    @staticmethod
+    def _attach_kill_on_close_job(process):
+        """Windows：把 Ollama 子进程放进 Job Object，宿主进程退出即一起结束。
+
+        避免终端窗口被关闭/进程被强杀后，Ollama 变成孤立后台进程。
+        非 Windows 或分配失败时返回 None（不影响正常启停路径）。
+        """
+        if sys.platform != "win32" or process is None:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+            class IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_ulonglong),
+                    ("WriteOperationCount", ctypes.c_ulonglong),
+                    ("OtherOperationCount", ctypes.c_ulonglong),
+                    ("ReadTransferCount", ctypes.c_ulonglong),
+                    ("WriteTransferCount", ctypes.c_ulonglong),
+                    ("OtherTransferCount", ctypes.c_ulonglong),
+                ]
+
+            class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+            JobObjectExtendedLimitInformation = 9
+
+            kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+            kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+            kernel32.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD
+            ]
+            kernel32.AssignProcessToJobObject.argtypes = [
+                wintypes.HANDLE, wintypes.HANDLE
+            ]
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            job = kernel32.CreateJobObjectW(None, None)
+            if not job:
+                return None
+            info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not kernel32.SetInformationJobObject(
+                job, JobObjectExtendedLimitInformation,
+                ctypes.byref(info), ctypes.sizeof(info),
+            ):
+                kernel32.CloseHandle(job)
+                return None
+            handle = wintypes.HANDLE(int(process._handle))
+            if not kernel32.AssignProcessToJobObject(job, handle):
+                # 父进程本身已在不允许 breakaway 的 Job 里时会失败；
+                # 此时不能启用 kill-on-close，否则关闭空 Job 没有意义。
+                kernel32.CloseHandle(job)
+                return None
+            return job
+        except Exception:
+            try:
+                logging.getLogger("Nascence.Runtime").exception(
+                    "Ollama Job Object 绑定失败，跳过孤立进程保护"
+                )
+            except Exception:
+                pass
+            return None
 
     def start_ollama(self):
         import requests
@@ -486,6 +576,9 @@ class Runtime:
             bufsize=1,
             start_new_session=True,
         )
+        self._ollama_job = self._attach_kill_on_close_job(self.ollama_process)
+        if self._ollama_job:
+            logging.info("Ollama 已绑定到 Job Object：宿主退出时自动结束")
         threading.Thread(
             target=self._pipe_process_output,
             args=(self.ollama_process, "Ollama"),
@@ -967,6 +1060,17 @@ class Runtime:
                         os.killpg(os.getpgid(self.ollama_process.pid), signal.SIGKILL)
                 except Exception:
                     pass
+        if self._ollama_job is not None:
+            try:
+                import ctypes
+                from ctypes import wintypes
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+                kernel32.CloseHandle.restype = wintypes.BOOL
+                kernel32.CloseHandle(self._ollama_job)
+            except Exception:
+                pass
+            self._ollama_job = None
         # 停止 multiprocessing 写者/子进程；否则面板重启后旧子进程会变成孤儿。
         try:
             import multiprocessing

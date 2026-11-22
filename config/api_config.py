@@ -124,6 +124,12 @@ DEFAULT_CONFIG = {
     "desktop_snapshot_cache_ttl": 1.2,      # 同一窗口快照复用秒数；动作后主动失效
     "desktop_runtime_enabled": True,        # 常驻桌面运行时：空闲只观察，目标到达才执行
     "desktop_runtime_idle_interval": 5.0,   # 空闲刷新桌面概览的间隔（秒），不调用模型
+    "desktop_step_window": 10,               # 软步数窗口：超出后回执“仍在尝试”，不直接失败
+    "desktop_safety_max_steps": 100,        # 跑飞保护上限，仅用于极端情况
+    "desktop_receipt_interval": 4.0,        # 运行中回执最小间隔（秒）
+    "desktop_plan_enabled": True,           # 复杂任务先做一次高层规划
+    "desktop_plan_max_steps": 6,            # 规划最多几步
+    "desktop_verify_done": True,            # done 前做最低限度事实验收
     "desktop_observe_software": True,       # 软件打开后由电脑插件读窗口内容
     "desktop_launch_mode": "auto",          # auto=已打开就复用镜像，否则新开；new=总是新开；reuse=只复用镜像
     "desktop_window_mode": "float",         # float=窗口浮在工作区内（宿主键鼠可输入）；embed=真子窗口（可能无法接收宿主键盘）

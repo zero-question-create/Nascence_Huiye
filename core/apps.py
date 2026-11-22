@@ -482,6 +482,18 @@ class AppContext:
                 res = await plugin.send_clipboard_to_current()
                 return self._remember_result(res)
 
+            if action == "cancel_desktop":
+                plugin = self._plugin_for("desktop")
+                if plugin is None or not hasattr(plugin, "cancel_current_task"):
+                    for candidate in self._all_plugins():
+                        if hasattr(candidate, "cancel_current_task"):
+                            plugin = candidate
+                            break
+                if plugin is None:
+                    return self._fail("找不到正在运行的电脑插件")
+                res = plugin.cancel_current_task("cognition")
+                return self._remember_result(res)
+
             if action == "app_do":
                 # 通用任务接口：把一件事交给“可动手”的插件（电脑/虚拟桌面等）。
                 app_id = str(data.get("app_id") or "").strip()

@@ -10,30 +10,44 @@
 # 虚拟环境与 Python 缓存
 venv/
 .venv/
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-*.egg-info/
+**/__pycache__/
+**/*.py[cod]
+**/*$py.class
+**/*.so
+**/*.egg-info/
 dist/
 build/
 
-# 敏感与私有配置（保护隐私与密钥，绝不打入镜像）
-config/api_config.json
-config/plugins.json
-config/qq_manifest.json
-config/bilibili_credentials.json
-config/wechat_manifest.json
-config/__pycache__/
-.env*
+# 敏感与私有配置：默认全排除，只保留代码入口、插件引导清单和示例模板
+config/*
+!config/api_config.py
+!config/constants.py
+!config/plugin_bootstrap.json
+!config/*.example.json
+**/.env*
 
-# 运行时数据与日志
-data/test/
-data/notes/
+# 运行时数据与日志：只保留冷启动提示词，其余本地数据一律不进镜像
+data/*
+!data/cold_start_prompts.py
 run/logs/
 run/control_panel.lock
-*.log
+run/desktop_worker.json
+run/bat_temp.bat
+**/*.log
 debug.log
+**/*.lnk
+
+# 独立插件项目：各自独立的 git 仓库，不随核心项目进镜像；
+# 只保留核心的插件框架文件（Docker 的忽略规则不区分目录，故用白名单）。
+plugins/*
+!plugins/__init__.py
+!plugins/base.py
+!plugins/chat_store.py
+!plugins/panel.py
+!plugins/registry.py
+
+# 本地文档（设计稿、实施记录等）
+docs/
 
 # 本地 Ollama 模型二进制
 ollama/
@@ -46,4 +60,4 @@ run/qt5-plugins/
 # 测试脚本与临时文件
 test_*.py
 *_test.py
-*.tmp
+**/*.tmp

@@ -44,6 +44,18 @@ class PanelProvider:
         """
         return {"ok": False, "error": "这个插件没有可执行的面板动作"}
 
+    def pages(self, plugin) -> list:
+        """插件自述的独立页面/标签（只在该插件运行时展示）。
+
+        每个 page 是一个 dict，至少包含 id/label/kind；核心面板按 kind
+        通用渲染，不需要为每个插件改前端代码。默认没有独立页面。
+        """
+        return []
+
+    def page_data(self, plugin, page_id: str, query: dict = None) -> dict:
+        """独立页面的数据接口；返回 {"ok": bool, "data": ...}。"""
+        return {"ok": False, "error": "这个插件没有页面数据接口"}
+
 
 def resolve(plugin_id: str):
     """读取 plugins/<id>/panel.py 的 PANEL；没有则返回 None。"""

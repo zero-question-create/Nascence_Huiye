@@ -447,6 +447,55 @@ def panel_action(plugin_id: str, key: str, payload: dict = None) -> dict:
     return result if isinstance(result, dict) else {"ok": True}
 
 
+def panel_pages() -> List[dict]:
+    """所有正在运行插件自述的独立页面。"""
+    pages = []
+    for plugin_id in plugin_ids():
+        instance = get_plugin(plugin_id)
+        if instance is None or not instance.is_running():
+            continue
+        provider = _panel_provider(plugin_id)
+        if provider is None:
+            continue
+        try:
+            declared = provider.pages(instance)
+        except Exception:
+            _logger().exception("插件 %s 的面板页面声明失败", plugin_id)
+            continue
+        for page in declared or []:
+            if not isinstance(page, dict):
+                continue
+            page_id = str(page.get("id") or "").strip()
+            label = str(page.get("label") or "").strip()
+            if not page_id or not label:
+                continue
+            item = dict(page)
+            item["id"] = page_id
+            item["label"] = label
+            item["plugin_id"] = plugin_id
+            pages.append(item)
+    pages.sort(key=lambda item: (int(item.get("order") or 50), item.get("label") or ""))
+    return pages
+
+
+def panel_page_data(plugin_id: str, page_id: str, query: dict = None) -> dict:
+    """取插件独立页面的数据；插件没运行/没声明页面时拒绝。"""
+    instance = get_plugin(plugin_id)
+    if instance is None:
+        return {"ok": False, "error": "插件不存在"}
+    if not instance.is_running():
+        return {"ok": False, "error": "插件没有运行"}
+    provider = _panel_provider(plugin_id)
+    if provider is None:
+        return {"ok": False, "error": "这个插件没有面板页面"}
+    try:
+        result = provider.page_data(instance, str(page_id or ""), query or {})
+    except Exception as exc:
+        _logger().exception("插件 %s 页面数据失败", plugin_id)
+        return {"ok": False, "error": str(exc)}
+    return result if isinstance(result, dict) else {"ok": False, "error": "页面没有返回数据"}
+
+
 def list_plugins() -> List[dict]:
     """供面板展示：不返回 API Key 明文。"""
     cfg = load_config()
