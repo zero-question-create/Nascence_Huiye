@@ -31,7 +31,7 @@ DEFAULT_PAGE_SIZE = 8    # 每页候选数量
 APP_ACTIONS = {
     "open_conversation", "read_earlier", "scroll_to_bottom",
     "close_conversation", "close_app", "app_do", "send_clipboard",
-    "cancel_desktop",
+    "cancel_desktop", "read_notepad",
     # 插件自述动作（技能）也走 AppContext.execute 的统一分发。
     "screenshot", "bilibili_video", "read_media", "plugin_forge",
 }
@@ -153,6 +153,7 @@ def _system_prompt(has_apps: bool = False, extra_actions: dict = None) -> str:
             "- {\"action\":\"close_app\"}\n"
             "- {\"action\":\"send_clipboard\"}\n"
             "- {\"action\":\"cancel_desktop\"}\n"
+            "- {\"action\":\"read_notepad\",\"page\":1}\n"
             "- {\"action\":\"app_do\",\"task\":\"要它替我做的一件事\"}\n"
         )
     if extra_actions:
@@ -193,6 +194,8 @@ def _system_prompt(has_apps: bool = False, extra_actions: dict = None) -> str:
             "才在该动作 JSON 里加 \"repeat_override\": true；只对这一次有效，不要自己加。\n"
             "14. 电脑动作回执显示“可停止=是”，且用户明确说停下/别做了，"
             "或这件事已经不需要继续时，用 cancel_desktop 停止当前动作。\n"
+            "15. 要看记事本内容用 read_notepad，默认 page=1；回执/结果里会写总页数，"
+            "内容没读完就继续 page=2、3…，不要要求一次全量，也不要用 app_do 去翻记事本。\n"
         )
     return "".join(parts)
 

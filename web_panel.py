@@ -887,8 +887,8 @@ async def handle_cognitive_start(request):
     """总览页：启动全局认知循环。"""
     try:
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, panel.RUNTIME.start_cognitive)
-        return web.json_response({"ok": True})
+        state = await loop.run_in_executor(None, panel.RUNTIME.start_cognitive)
+        return web.json_response({"ok": True, "state": state or "started"})
     except Exception as e:
         return web.json_response({"ok": False, "error": panel.format_error(str(e))}, status=500)
 
@@ -897,8 +897,8 @@ async def handle_cognitive_stop(request):
     """总览页：停止全局认知循环（插件服务不受影响）。"""
     try:
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, panel.RUNTIME.stop_cognitive)
-        return web.json_response({"ok": True})
+        state = await loop.run_in_executor(None, panel.RUNTIME.stop_cognitive)
+        return web.json_response({"ok": True, "state": state or "stopped"})
     except Exception as e:
         return web.json_response({"ok": False, "error": panel.format_error(str(e))}, status=500)
 

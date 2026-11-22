@@ -130,6 +130,8 @@ DEFAULT_CONFIG = {
     "desktop_plan_enabled": True,           # 复杂任务先做一次高层规划
     "desktop_plan_max_steps": 6,            # 规划最多几步
     "desktop_verify_done": True,            # done 前做最低限度事实验收
+    "notepad_line_height_px": 20,           # 记事本分页：估算每行像素高度
+    "notepad_page_lines_max": 80,           # 记事本分页：单页最多行数
     "desktop_observe_software": True,       # 软件打开后由电脑插件读窗口内容
     "desktop_launch_mode": "auto",          # auto=已打开就复用镜像，否则新开；new=总是新开；reuse=只复用镜像
     "desktop_window_mode": "float",         # float=窗口浮在工作区内（宿主键鼠可输入）；embed=真子窗口（可能无法接收宿主键盘）

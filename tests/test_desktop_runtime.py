@@ -107,6 +107,45 @@ class DesktopRuntimeTest(unittest.TestCase):
             plugin.gate.set()
             runtime.stop()
 
+    def test_cancel_drains_queued_goal(self):
+        plugin = FakePlugin()
+        runtime = DesktopRuntime(plugin, idle_interval=1.0)
+        runtime.start()
+        try:
+            runtime.submit("长任务", "")
+            self.assertTrue(plugin.started.wait(2.0))
+            queued = runtime.submit("排队任务", "", preempt=True)
+            self.assertTrue(queued.get("ok"))
+            self.assertTrue(runtime.cancel("全部停止"))
+            plugin.gate.set()
+            self.assertTrue(self.wait_until(lambda: bool(plugin.finished)))
+            time.sleep(0.3)
+            # 排队目标不能在停止后又冒出来执行。
+            self.assertEqual([call[0] for call in plugin.calls], ["长任务"])
+            self.assertEqual(runtime.status()["queued"], 0)
+        finally:
+            plugin.gate.set()
+            runtime.stop()
+
+    def test_wait_idle_after_cancel(self):
+        plugin = FakePlugin()
+        runtime = DesktopRuntime(plugin, idle_interval=1.0)
+        runtime.start()
+        try:
+            runtime.submit("长任务", "")
+            self.assertTrue(plugin.started.wait(2.0))
+            runtime.cancel("停止后马上换任务")
+            # 目标还没走到步骤边界，wait_idle 不能提前返回 true。
+            self.assertFalse(runtime.wait_idle(0.3))
+            plugin.gate.set()
+            self.assertTrue(runtime.wait_idle(2.0))
+            # idle 之前必须已经写回插件侧完成状态，否则新任务会被旧的 running 拒掉。
+            self.assertTrue(plugin.finished)
+            self.assertEqual(runtime.status()["state"], "idle")
+        finally:
+            plugin.gate.set()
+            runtime.stop()
+
     def test_step_window_and_done_receipts(self):
         plugin = ProgressPlugin()
         runtime = DesktopRuntime(plugin, idle_interval=1.0)

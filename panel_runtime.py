@@ -357,7 +357,12 @@ class Runtime:
         self.cognitive_thread = None
         self.cognitive_loop = None
         self.cognitive_task = None
-        self._cognitive_lock = threading.Lock()
+        # 停止是异步的：一轮 LLM/嵌入调用可能超过 join 超时。
+        # 这段时间里点“启动”不能静默丢掉，先登记，等旧线程退出后自动拉起。
+        self._cognitive_lock = threading.RLock()
+        self._cognitive_stopping = threading.Event()
+        self._cognitive_restart_pending = threading.Event()
+        self._cognitive_restart_allowed = threading.Event()
         self._lock = threading.Lock()
         self._fake_lock = threading.Lock()
         self._shutdown_done = False
@@ -799,16 +804,57 @@ class Runtime:
         threading.Thread(target=_run, name="PluginAutostart", daemon=True).start()
 
     def _start_cognitive_thread(self):
-        """启动全局唯一认知循环（幂等；不依赖 QQ/微信连接）。"""
+        """启动全局唯一认知循环（幂等；不依赖 QQ/微信连接）。
+
+        返回 "started" / "running" / "restart_pending"。
+        如果旧循环还在停止收尾（join 超时），不能直接忽略启动请求：
+        登记一次重启，由 `_restart_when_cognitive_stops` 在旧线程退出后拉起。
+        """
         with self._cognitive_lock:
-            if self.cognitive_thread and self.cognitive_thread.is_alive():
-                return
+            old = self.cognitive_thread
+            if old and old.is_alive():
+                if self._cognitive_stopping.is_set():
+                    self._cognitive_restart_pending.set()
+                    self._cognitive_restart_allowed.set()
+                    logging.info("认知循环正在停止，已登记重启（旧线程退出后自动启动）")
+                    threading.Thread(
+                        target=self._restart_when_cognitive_stops,
+                        args=(old,),
+                        name="CognitiveRestart",
+                        daemon=True,
+                    ).start()
+                    return "restart_pending"
+                return "running"
+            self._cognitive_stopping.clear()
+            self._cognitive_restart_allowed.clear()
             self.cognitive_thread = threading.Thread(
                 target=self._cognitive_main,
                 name="CognitiveLoop",
                 daemon=True,
             )
             self.cognitive_thread.start()
+            return "started"
+
+    def _restart_when_cognitive_stops(self, old):
+        """等旧认知线程真正退出后，如果有登记的启动请求就拉起新循环。"""
+        old.join()
+        with self._cognitive_lock:
+            if not self._cognitive_restart_pending.is_set():
+                return
+            if not self._cognitive_restart_allowed.is_set():
+                logging.info("停止请求已覆盖待重启，取消重启")
+                return
+            self._cognitive_restart_pending.clear()
+            self._cognitive_restart_allowed.clear()
+            if self.shutdown_requested or self._shutdown_done:
+                logging.info("面板正在关闭，取消认知循环重启")
+                return
+            if self.cognitive_thread is old:
+                self.cognitive_thread = None
+            logging.info("旧认知循环已退出，执行登记的重新启动")
+            # 持有同一把锁启动：与 stop_cognitive 的“置停止标志 + 取线程”
+            # 串行化，避免刚决定重启就被 stop 漏掉。
+            self._start_cognitive_thread()
 
     def _cognitive_main(self):
         from core.cognition import cognitive_loop
@@ -816,6 +862,12 @@ class Runtime:
             self.cognitive_loop = asyncio.new_event_loop()
             asyncio.set_event_loop(self.cognitive_loop)
             self.cognitive_task = self.cognitive_loop.create_task(cognitive_loop())
+            # 启动窗口内就被要求停止：此时 stop_cognitive 可能还看不到 task，
+            # 必须在任务真正跑起来前补一次取消，否则 cognitive_loop 会把
+            # request_graceful_stop 的清零掉，停止请求就丢了。
+            if self._cognitive_stopping.is_set():
+                self.cognitive_task.cancel()
+                logging.info("认知循环启动时已收到停止请求，直接取消")
             logging.info("全局认知循环已启动（语言模型 primary）")
             self.cognitive_loop.run_until_complete(self.cognitive_task)
         except asyncio.CancelledError:
@@ -846,27 +898,44 @@ class Runtime:
     def start_cognitive(self):
         """供插件/面板调用：确保核心与全局认知循环已启动。"""
         self.initialize()
-        self._start_cognitive_thread()
+        return self._start_cognitive_thread()
 
     def stop_cognitive(self):
-        """停止全局认知循环；插件服务可以继续独立停止。"""
+        """停止全局认知循环；插件服务可以继续独立停止。
+
+        返回 "stopped" / "stopping"。一轮 LLM/嵌入调用可能让 join 超时，
+        这时只标记停止中，不做强杀；下一次启动会登记为等待重启。
+        """
+        # 停止优先于尚未执行的“启动”：先撤销待重启请求。
+        # 与 _restart_when_cognitive_stops 共用同一把锁，避免“刚决定重启就被 stop 漏掉”。
+        with self._cognitive_lock:
+            self._cognitive_restart_pending.clear()
+            self._cognitive_restart_allowed.clear()
+            self._cognitive_stopping.set()
+            loop = self.cognitive_loop
+            task = self.cognitive_task
+            thread = self.cognitive_thread
         try:
             from core.cognition import request_graceful_stop
             request_graceful_stop()
         except Exception:
             pass
-        loop = self.cognitive_loop
-        task = self.cognitive_task
         if loop is not None and task is not None and not task.done():
             try:
                 loop.call_soon_threadsafe(task.cancel)
             except Exception:
                 pass
-        thread = self.cognitive_thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=5.0)
+        if thread is not None and thread is not threading.current_thread():
+            if thread.is_alive():
+                thread.join(timeout=5.0)
             if not thread.is_alive():
-                self.cognitive_thread = None
+                with self._cognitive_lock:
+                    if self.cognitive_thread is thread:
+                        self.cognitive_thread = None
+                return "stopped"
+            logging.info("认知循环仍在收尾（当前一轮未结束），已标记停止中")
+            return "stopping"
+        return "stopped"
 
     def start_qq(self):
         self.initialize()

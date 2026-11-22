@@ -135,8 +135,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
            align-items:center;gap:12px;background:var(--menu-bg);
            border-bottom:1px solid var(--border);flex-wrap:nowrap}
   .topbar-left{display:flex;align-items:center;gap:10px;flex:0 0 auto;min-width:0}
-  .topbar-center{display:flex;align-items:center;justify-content:center;flex:1 1 auto;min-width:0;overflow-x:auto;scrollbar-width:none}
-  .topbar-center::-webkit-scrollbar{display:none}
+  .topbar-center{display:flex;align-items:center;justify-content:center;flex:1 1 auto;min-width:0;overflow:hidden}
   .topbar-right{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex:0 0 auto;min-width:0}
   .brand-logo{width:28px;height:28px;flex:none;display:flex;align-items:center;justify-content:center;
               background:linear-gradient(135deg,#1c1c1c 0%,#8a8a8a 55%,#ffffff 100%);
@@ -145,7 +144,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
   .brand-title{font-size:15px;font-weight:800;letter-spacing:.04em;white-space:nowrap;
                color:var(--text);line-height:1.2}
   .brand-sub{font-size:10px;color:var(--muted);letter-spacing:.1em;line-height:1.2}
-  #nav{display:flex;align-items:center;gap:4px;padding:0;background:transparent}
+  #nav{display:flex;align-items:center;gap:4px;padding:0;background:transparent;flex-wrap:nowrap}
   #nav button{position:relative;border:1px solid transparent;background:transparent;color:var(--muted);
               padding:7px 16px;font-size:14px;cursor:pointer;border-radius:0;font-family:inherit;
               transition:color .18s,background .18s,border-color .18s;white-space:nowrap}
@@ -164,6 +163,30 @@ PAGE_HTML = r"""<!DOCTYPE html>
   #topbar .theme-toggle:hover,#topbar #restartBtn:hover{color:var(--accent);border-color:var(--accent)}
   #topbar #shutdownBtn{color:var(--danger,#d64545);border-color:var(--border)}
   #topbar #shutdownBtn:hover{color:#fff;background:#d64545;border-color:#d64545}
+  /* 窄屏：导航收进 ☰，从顶栏下方展开；顶栏本身不换行 */
+  #btnNavToggle{display:none;flex:none;border:1px solid var(--border);background:transparent;
+                color:var(--muted);padding:6px 10px;font-size:15px;line-height:1;cursor:pointer;
+                border-radius:0;font-family:inherit;white-space:nowrap}
+  #btnNavToggle:hover{color:var(--accent);border-color:var(--accent)}
+  #navDropdown{position:fixed;top:56px;left:50%;z-index:70;
+               transform:translateX(-50%) translateY(-10px) scale(.97);transform-origin:top center;
+               opacity:0;visibility:hidden;pointer-events:none;
+               display:flex;align-items:center;justify-content:center;gap:4px;flex-wrap:nowrap;
+               max-width:calc(100vw - 16px);overflow-x:auto;scrollbar-width:none;
+               padding:8px 12px;background:var(--menu-bg);
+               border-bottom:1px solid var(--border);box-shadow:0 10px 24px rgba(0,0,0,.18);
+               transition:opacity .2s ease,transform .24s cubic-bezier(.34,1.56,.64,1),visibility .2s}
+  #navDropdown::-webkit-scrollbar{display:none}
+  #navDropdown.open{opacity:1;visibility:visible;pointer-events:auto;
+                    transform:translateX(-50%) translateY(0) scale(1)}
+  #navDropdown .dd-item{border:1px solid transparent;background:transparent;color:var(--muted);
+               padding:7px 14px;font-size:13.5px;cursor:pointer;border-radius:0;font-family:inherit;
+               white-space:nowrap;position:relative;transition:color .18s,background .18s}
+  #navDropdown .dd-item:hover{color:var(--text);background:var(--surface-2)}
+  #navDropdown .dd-item.active{color:var(--text);font-weight:700;background:var(--surface-2);
+               border-color:var(--border)}
+  #navDropdown .dd-item.active::after{content:"";position:absolute;left:10px;right:10px;bottom:2px;
+               height:2px;background:var(--accent)}
   main{padding:18px 24px 40px}
   .panel{background:var(--surface);border:1px solid var(--border);border-radius:0;
          padding:16px 18px;position:relative}
@@ -230,12 +253,19 @@ PAGE_HTML = r"""<!DOCTYPE html>
   .update-text{font-size:14px;font-weight:700;line-height:1.5}
 
   @media(max-width:760px){
-    #topbar{height:auto;min-height:56px;padding:8px 12px;flex-wrap:wrap}
-    .topbar-left{flex:1 1 100%}.topbar-center{order:3;width:100%;justify-content:flex-start;overflow:auto}
-    .topbar-right{flex:1 1 100%;justify-content:flex-start}
+    #topbar{padding:0 12px;gap:8px}
+    .brand-sub{display:none}
+    #stateBadge{display:none}
     #nav button{padding:7px 10px;font-size:13px}
     main{padding:14px 12px 30px}
     .update-box{min-width:0;width:88vw}
+  }
+  @media(max-width:560px){
+    .brand-text{display:none}
+    #cognitiveBadge{display:none}
+    #topbar{padding:0 8px;gap:6px}
+    #topbar .theme-toggle,#topbar #restartBtn,#topbar #shutdownBtn{padding:6px 8px;font-size:11px}
+    #navDropdown .dd-item{padding:7px 10px;font-size:13px}
   }
 .task-card{border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:10px;background:var(--surface);cursor:pointer}
 .task-head{display:flex;justify-content:space-between;gap:8px;align-items:center}
@@ -266,6 +296,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
       <button data-page="config">配置</button>
       <button data-page="maint">维护</button>
     </nav>
+    <button id="btnNavToggle" type="button" title="目录" aria-label="展开导航" aria-expanded="false">☰</button>
   </div>
   <div class="topbar-right">
     <span id="cognitiveBadge" class="badge off">认知循环：已停止</span>
@@ -275,6 +306,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
     <button id="shutdownBtn" title="停止认知循环与全部插件服务、保存全部数据并退出面板">关闭面板</button>
   </div>
 </header>
+<div id="navDropdown" role="menu" aria-label="导航目录"></div>
 
 <main>
   <!-- 总览 -->
@@ -889,6 +921,8 @@ function activatePluginPage(key, page, section){
   if(section) section.classList.add('active');
   activePluginPage = key;
   if(page && section) loadPluginPageData(page, section);
+  syncNavDropdownActive();
+  closeNavDropdown();
 }
 
 async function loadPluginPages(){
@@ -946,6 +980,8 @@ async function loadPluginPages(){
       if(overview) overview.click();
     }
   }
+  buildNavDropdown();
+  layoutNav();
 }
 
 async function loadPluginPageData(page, section){
@@ -1004,15 +1040,118 @@ async function loadPluginPageData(page, section){
   }
 }
 
+// ===== 顶栏导航：放得下就平铺；放不下收进 ☰，从顶栏下方展开 =====
+const navToggleBtn = $('btnNavToggle');
+const navDropdown = $('navDropdown');
+
+function navButtons(){
+  return Array.from(document.querySelectorAll('#nav button'));
+}
+function syncNavDropdownActive(){
+  if(!navDropdown) return;
+  const active = document.querySelector('#nav button.active');
+  const key = active ? active.dataset.page : '';
+  navDropdown.querySelectorAll('.dd-item').forEach(item => {
+    item.classList.toggle('active', item.dataset.page === key);
+  });
+}
+function buildNavDropdown(){
+  if(!navDropdown) return;
+  navDropdown.innerHTML = '';
+  navButtons().forEach(src => {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'dd-item';
+    item.dataset.page = src.dataset.page || '';
+    item.textContent = src.textContent || '';
+    item.setAttribute('role', 'menuitem');
+    item.onclick = () => {
+      const target = navButtons().find(b => b.dataset.page === item.dataset.page);
+      closeNavDropdown();
+      if(target) target.click();
+    };
+    navDropdown.appendChild(item);
+  });
+  syncNavDropdownActive();
+}
+function openNavDropdown(){
+  if(!navDropdown) return;
+  buildNavDropdown();
+  navDropdown.classList.add('open');
+  if(navToggleBtn) navToggleBtn.setAttribute('aria-expanded', 'true');
+}
+function closeNavDropdown(){
+  if(!navDropdown) return;
+  navDropdown.classList.remove('open');
+  if(navToggleBtn) navToggleBtn.setAttribute('aria-expanded', 'false');
+}
+function toggleNavDropdown(){
+  if(navDropdown && navDropdown.classList.contains('open')) closeNavDropdown();
+  else openNavDropdown();
+}
+
+function layoutNav(){
+  const nav = $('nav'), btn = $('btnNavToggle'), bar = $('topbar');
+  if(!nav || !btn || !bar) return;
+  const left = document.querySelector('.topbar-left');
+  const right = document.querySelector('.topbar-right');
+  // 先临时展开导航量自然宽度；左右栏是 flex:0 0 auto，scrollWidth 即所需宽度。
+  nav.style.display = 'flex';
+  btn.style.display = 'none';
+  const navW = nav.scrollWidth || nav.getBoundingClientRect().width;
+  const leftW = left ? left.scrollWidth : 0;
+  const rightW = right ? right.scrollWidth : 0;
+  const margin = 40;
+  if((leftW + navW + rightW + margin) <= bar.clientWidth){
+    nav.style.display = 'flex';
+    btn.style.display = 'none';
+    closeNavDropdown();
+  } else {
+    nav.style.display = 'none';
+    btn.style.display = 'inline-block';
+  }
+  syncNavDropdownActive();
+}
+
+if(navToggleBtn){
+  navToggleBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleNavDropdown(); });
+}
+document.addEventListener('click', (e) => {
+  if(!navDropdown || !navDropdown.classList.contains('open')) return;
+  if(navDropdown.contains(e.target) || (navToggleBtn && navToggleBtn.contains(e.target))) return;
+  closeNavDropdown();
+});
+document.addEventListener('keydown', (e) => {
+  if(e.key === 'Escape') closeNavDropdown();
+});
+let _navResizeTimer = null;
+window.addEventListener('resize', () => {
+  // 视口尺寸变化时媒体查询/字体回流可能比 resize 事件晚一帧，补一次延迟重排。
+  layoutNav();
+  clearTimeout(_navResizeTimer);
+  _navResizeTimer = setTimeout(layoutNav, 120);
+});
+window.addEventListener('orientationchange', () => setTimeout(layoutNav, 160));
+// 顶栏实际宽度变化时再排一次；比只依赖 resize 事件更稳（内嵌浏览器/缩放场景）。
+if(window.ResizeObserver && $('topbar')){
+  new ResizeObserver(() => layoutNav()).observe($('topbar'));
+}
+if(document.fonts && document.fonts.ready) document.fonts.ready.then(layoutNav);
+
 // 页签切换
+function activatePage(btn){
+  document.querySelectorAll('nav button').forEach(b=>b.classList.remove('active'));
+  document.querySelectorAll('#navDropdown .dd-item').forEach(b=>b.classList.remove('active'));
+  document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
+  btn.classList.add('active');
+  const page = $('page-'+btn.dataset.page);
+  if(page) page.classList.add('active');
+  activePluginPage = btn.dataset.pluginPage ? btn.dataset.page : '';
+  syncNavDropdownActive();
+  closeNavDropdown();
+}
 document.querySelectorAll('nav button').forEach(btn=>{
-  btn.onclick = () => {
-    document.querySelectorAll('nav button').forEach(b=>b.classList.remove('active'));
-    document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
-    btn.classList.add('active');
-    $('page-'+btn.dataset.page).classList.add('active');
-    activePluginPage = btn.dataset.pluginPage ? btn.dataset.page : '';
-  };
+  btn.onclick = () => activatePage(btn);
 });
 
 // 总览与配置刷新
@@ -1671,12 +1810,22 @@ $('shutdownBtn').onclick = async () => {
 };
 $('ovCognitiveStart').onclick = async () => {
   toast('认知循环启动中…');
-  try{ await post('/api/cognitive/start'); toast('认知循环已启动'); refreshStats(); }
+  try{
+    const r = await post('/api/cognitive/start');
+    toast(r.state === 'restart_pending'
+      ? '上一轮还在收尾，停止后会自动启动'
+      : '认知循环已启动');
+    refreshStats();
+  }
   catch(e){ toast('启动失败：'+e.message); }
 };
 $('ovCognitiveStop').onclick = async () => {
   toast('正在停止认知循环…');
-  try{ await post('/api/cognitive/stop'); toast('认知循环已停止'); refreshStats(); }
+  try{
+    const r = await post('/api/cognitive/stop');
+    toast(r.state === 'stopping' ? '当前一轮还在收尾，结束后停止' : '认知循环已停止');
+    refreshStats();
+  }
   catch(e){ toast('停止失败：'+e.message); }
 };
 $('btnPluginBack').onclick = () => closePluginDetail();
@@ -1862,6 +2011,7 @@ refreshStats();
 loadConfig();
 loadPlugins();
 loadPluginPages();
+layoutNav();
 loadCommunityConfig();
 loadCommunity(false);
 setInterval(refreshStats, 500);

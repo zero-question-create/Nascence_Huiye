@@ -42,7 +42,7 @@ _NAVIGATE_ACTIONS = {
 }
 _OBSERVE_ACTIONS = {
     "snapshot", "url", "clipboard_get", "read_txt", "read_media",
-    "screenshot", "bilibili_video",
+    "screenshot", "bilibili_video", "read_notepad",
 }
 _CLICK_ACTIONS = {"click", "click_at", "focus", "focus_at", "select"}
 _INPUT_ACTIONS = {

@@ -482,6 +482,38 @@ class AppContext:
                 res = await plugin.send_clipboard_to_current()
                 return self._remember_result(res)
 
+            if action == "read_notepad":
+                plugin = self._plugin_for("desktop")
+                if plugin is None or not hasattr(plugin, "read_notepad"):
+                    for candidate in self._all_plugins():
+                        if hasattr(candidate, "read_notepad"):
+                            plugin = candidate
+                            break
+                if plugin is None:
+                    return self._fail("找不到电脑插件")
+                try:
+                    page = int(data.get("page") or 1)
+                except (TypeError, ValueError):
+                    page = 1
+                page_lines = data.get("page_lines")
+                try:
+                    page_lines = int(page_lines) if page_lines else None
+                except (TypeError, ValueError):
+                    page_lines = None
+                import asyncio
+
+                loop = asyncio.get_running_loop()
+                res = await loop.run_in_executor(
+                    None, lambda: plugin.read_notepad(page, page_lines)
+                )
+                if isinstance(res, dict) and res.get("ok"):
+                    self.remember_state(
+                        "desktop_notepad_page",
+                        f"[记事本第 {res.get('page')}/{res.get('pages')} 页]\n"
+                        f"{res.get('content') or ''}",
+                    )
+                return self._remember_result(res)
+
             if action == "cancel_desktop":
                 plugin = self._plugin_for("desktop")
                 if plugin is None or not hasattr(plugin, "cancel_current_task"):
