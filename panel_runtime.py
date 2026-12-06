@@ -209,7 +209,16 @@ class StreamToLogger:
         while "\n" in self.buffer:
             line, self.buffer = self.buffer.split("\n", 1)
             if line:
-                self.logger.log(self.level, line)
+                # jieba 把构建词典的进度写到 stderr；这不是错误，别刷成 [ERROR]。
+                if line.startswith((
+                    "Building prefix dict",
+                    "Loading model from cache",
+                    "Loading model cost",
+                    "Prefix dict has been built",
+                )):
+                    self.logger.info(line)
+                else:
+                    self.logger.log(self.level, line)
         return len(str(text))
 
     def flush(self):
@@ -833,7 +842,45 @@ class Runtime:
                 daemon=True,
             )
             self.cognitive_thread.start()
+            # 通知插件动作层：认知循环已恢复，可以重新接收任务。
+            self._notify_plugins_cognition(True)
             return "started"
+
+    def _notify_plugins_cognition(self, running: bool, reason: str = "") -> None:
+        """把认知循环的启停状态同步给插件。
+
+        插件可以自己实现 on_cognition_start/on_cognition_stop；电脑插件用它在
+        停止认知时立刻取消当前动作循环，并拒绝新的电脑任务。
+        """
+        if not self.manage_plugins:
+            # CLI 本地聊天室不碰插件，避免为了一个通知实例化全部插件。
+            return
+        try:
+            from plugins import registry
+
+            for plugin_id in registry.plugin_ids():
+                plugin = registry.get_plugin(plugin_id)
+                if plugin is None:
+                    continue
+                hook_name = "on_cognition_start" if running else "on_cognition_stop"
+                hook = getattr(plugin, hook_name, None)
+                if not callable(hook):
+                    continue
+                try:
+                    if running:
+                        hook()
+                    else:
+                        try:
+                            hook(reason)
+                        except TypeError:
+                            hook()
+                except Exception:
+                    logging.exception(
+                        "[插件] 认知%s通知失败：%s",
+                        "启动" if running else "停止", plugin_id,
+                    )
+        except Exception:
+            logging.exception("同步认知循环状态到插件失败")
 
     def _restart_when_cognitive_stops(self, old):
         """等旧认知线程真正退出后，如果有登记的启动请求就拉起新循环。"""
@@ -920,6 +967,8 @@ class Runtime:
             request_graceful_stop()
         except Exception:
             pass
+        # 先让插件动作层收到停止信号，再取消当前认知任务。
+        self._notify_plugins_cognition(False, reason="认知循环停止")
         if loop is not None and task is not None and not task.done():
             try:
                 loop.call_soon_threadsafe(task.cancel)

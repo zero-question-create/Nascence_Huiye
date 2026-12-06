@@ -913,6 +913,11 @@ def request_graceful_stop():
     _cognitive_running = False  # 阻止在空闲时启动新的一轮
 
 
+def is_cognitive_running() -> bool:
+    """全局认知循环是否处于运行状态；插件动作层用它判断是否还该继续动手。"""
+    return bool(_cognitive_running)
+
+
 def _select_dialogue_window(history: list, dialogue_count: int) -> list:
     """兼容旧调用保留：按“最近 N 条他人消息”定位对话窗口。
 
@@ -1220,7 +1225,7 @@ async def _run_action_decision(loop, thought_text, should_speak, talk_sent,
     #   1) 本轮收到新媒体（可能想收藏）；
     #   2) 记事本刚被读写过（可能想继续整理）；
     #   3) 刚说过话；没说上话的轮次只按 action_spontaneous_prob 小概率触发。
-    action_intent = _looks_like_action_intent(thought_text, action_context)
+    action_intent = _looks_like_action_intent(thought_text, context_hint)
     if not pending and not note_changed and not spoke_now and not action_intent:
         try:
             from config.api_config import config as _cfg
