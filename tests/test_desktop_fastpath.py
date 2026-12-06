@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from plugins.desktop import desktop_runtime
@@ -36,6 +37,8 @@ class DesktopFastPathTest(unittest.TestCase):
         backend = FakeBackend()
         with mock.patch.object(desktop_runtime.uia, "list_windows", return_value=[]), \
              mock.patch.object(desktop_runtime.uia, "backend", return_value=backend), \
+             mock.patch.object(desktop_runtime, "_resolve_named_target",
+                               return_value=None), \
              mock.patch("plugins.desktop.desktop_operator._find_new_window",
                         return_value=42):
             result = desktop_runtime.try_fast_task(FakePlugin(), "打开测试程序")
@@ -52,12 +55,78 @@ class DesktopFastPathTest(unittest.TestCase):
             desktop_runtime.uia, "list_windows", return_value=[]
         ), mock.patch.object(
             desktop_runtime.uia, "backend", return_value=backend
+        ), mock.patch.object(
+            desktop_runtime, "_find_desktop_shortcut", return_value=None
+        ), mock.patch.object(
+            desktop_runtime, "_resolve_named_target", return_value=None
         ), mock.patch("plugins.desktop.desktop_operator._find_new_window",
                       return_value=7):
             result = desktop_runtime.try_fast_task(FakePlugin(), "打开桌面上的QQ")
         self.assertTrue(result.get("ok"))
         self.assertEqual(result.get("hwnd"), 7)
         self.assertEqual(backend.clicked, ["icon_ref"])
+
+    def test_desktop_icon_double_click_wording(self):
+        backend = FakeBackend()
+        with mock.patch.object(
+            desktop_runtime.uia, "desktop_icons",
+            return_value=[{"ref": "icon_ref", "name": "魔法少女的魔女审判"}],
+        ), mock.patch.object(
+            desktop_runtime.uia, "list_windows", return_value=[]
+        ), mock.patch.object(
+            desktop_runtime.uia, "backend", return_value=backend
+        ), mock.patch.object(
+            desktop_runtime, "_find_desktop_shortcut", return_value=None
+        ), mock.patch.object(
+            desktop_runtime, "_resolve_named_target", return_value=None
+        ), mock.patch("plugins.desktop.desktop_operator._find_new_window",
+                      return_value=88):
+            result = desktop_runtime.try_fast_task(
+                FakePlugin(), "双击桌面上的“魔女审判”图标打开它",
+            )
+        self.assertTrue(result.get("ok"))
+        self.assertEqual(result.get("hwnd"), 88)
+        self.assertEqual(backend.clicked, ["icon_ref"])
+
+    def test_desktop_url_shortcut_launches_directly(self):
+        backend = FakeBackend()
+        shortcut = Path(r"C:\fake\魔法少女的魔女审判.url")
+        with mock.patch.object(
+            desktop_runtime.uia, "list_windows", return_value=[]
+        ), mock.patch.object(
+            desktop_runtime.uia, "backend", return_value=backend
+        ), mock.patch.object(
+            desktop_runtime, "_find_desktop_shortcut", return_value=shortcut
+        ), mock.patch.object(
+            desktop_runtime, "_launch_desktop_shortcut",
+            return_value={"ok": True, "url": "steam://rungameid/1"},
+        ), mock.patch.object(
+            desktop_runtime, "_resolve_named_target", return_value=None
+        ), mock.patch("plugins.desktop.desktop_operator._find_new_window",
+                      return_value=99):
+            result = desktop_runtime.try_fast_task(
+                FakePlugin(), "双击桌面上的“魔女审判”图标打开它",
+            )
+        self.assertTrue(result.get("ok"))
+        self.assertEqual(result.get("hwnd"), 99)
+
+    def test_steam_library_open_uses_appid(self):
+        backend = FakeBackend()
+        with mock.patch.object(
+            desktop_runtime.uia, "list_windows", return_value=[]
+        ), mock.patch.object(
+            desktop_runtime, "_find_steam_app",
+            return_value=(3101040, "Magical Girl Witch Trials"),
+        ), mock.patch.object(
+            desktop_runtime, "_launch_steam_app",
+            return_value={"ok": True, "url": "steam://rungameid/3101040"},
+        ), mock.patch.object(
+            desktop_runtime, "_resolve_named_target", return_value=None
+        ), mock.patch("plugins.desktop.desktop_operator._find_new_window",
+                      return_value=321):
+            result = desktop_runtime.try_fast_task(FakePlugin(), "在 Steam 里打开魔女审判")
+        self.assertTrue(result.get("ok"))
+        self.assertEqual(result.get("hwnd"), 321)
 
     def test_close_app(self):
         backend = FakeBackend()

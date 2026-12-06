@@ -55,6 +55,18 @@ MODE_RETRIEVAL_K = {
 
 current_speaker: str = None
 
+# 念头里出现明确的动作意图时，即使没有说话/没有新媒体，也应该问一次动作模型。
+# 只收“要动手”的动词，避免“看看/想想”这种观察词把每轮都变成动作抉择。
+_ACTION_INTENT_RE = re.compile(
+    r"(打开|启动|运行|点开|双击|点击|点一下|输入|搜索|搜一下|发给|发送|"
+    r"关闭|关掉|切到|切换|复制|粘贴|保存|删除|停止|取消)"
+)
+
+
+def _looks_like_action_intent(*texts) -> bool:
+    return any(_ACTION_INTENT_RE.search(str(text or "")) for text in texts)
+
+
 # ========== 反刍抑制常量 ==========
 RUMINATION_THRESHOLD = 2                            # 关键词连续出现 >= 此值，触发抑制
 SEED_INHIBIT_ROUNDS = RUMINATION_THRESHOLD * 3      # 种子抑制轮数
@@ -1208,7 +1220,8 @@ async def _run_action_decision(loop, thought_text, should_speak, talk_sent,
     #   1) 本轮收到新媒体（可能想收藏）；
     #   2) 记事本刚被读写过（可能想继续整理）；
     #   3) 刚说过话；没说上话的轮次只按 action_spontaneous_prob 小概率触发。
-    if not pending and not note_changed and not spoke_now:
+    action_intent = _looks_like_action_intent(thought_text, action_context)
+    if not pending and not note_changed and not spoke_now and not action_intent:
         try:
             from config.api_config import config as _cfg
             prob = float(_cfg.get("action_spontaneous_prob", 0.25))
@@ -1216,6 +1229,8 @@ async def _run_action_decision(loop, thought_text, should_speak, talk_sent,
             prob = 0.25
         if random.random() > max(0.0, min(1.0, prob)):
             return None
+    elif action_intent and not (pending or note_changed or spoke_now):
+        append_log("[动作抉择] 检测到动作意图，本轮主动询问动作模型")
 
     # 动作模型属于“当前打开的软件”；没有打开软件时沿用通道的默认动作模型。
     try:
@@ -1260,7 +1275,10 @@ async def _run_action_decision(loop, thought_text, should_speak, talk_sent,
         else:
             entry = result.get("entry") or {}
             signature = f"{action}:{entry.get('id') or result.get('detail') or ''}"
-        if ACTION_GUARD.is_duplicate(signature, ttl=90.0):
+        # app_do 的重交窗口短一些：失败后换个准确名字应该尽快能重试；
+        # 图片/表情/剪贴板仍保留原来的 90 秒防连发。
+        ttl = 30.0 if action == "app_do" else 90.0
+        if ACTION_GUARD.is_duplicate(signature, ttl=ttl):
             append_log(f"[重复抑制] 动作刚做过，跳过：{signature[:60]}")
             return None
         ACTION_GUARD.add(signature)

@@ -116,6 +116,7 @@ DEFAULT_CONFIG = {
     "desktop_task_timeout": 180,            # 单个电脑任务超时（秒）
     "desktop_thought_window": 10,           # 插件运行时把思考窗口设为 9~11 条
     "desktop_allow_screenshot": False,      # 是否允许操作手显式截图（默认不截图）
+    "desktop_screenshot_budget": 3,         # 每个电脑任务最多截图/视觉识别几次（自动补+显式）
     "desktop_allow_coordinate_input": True, # 允许坐标鼠标/键盘（UIA 语义动作失败时兜底）
     "desktop_allow_synthetic_keys": True,   # 允许合成按键/键入（Enter、快捷键、剪贴板输入）
     "desktop_allow_shell_windows": True,    # 允许操作 Progman/WorkerW/任务栏等 shell 窗口（放行所有窗口）

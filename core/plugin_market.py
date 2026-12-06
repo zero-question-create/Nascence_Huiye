@@ -24,6 +24,7 @@ from typing import Optional
 from config.api_config import config
 from core.plugin_install import (
     installed_plugin_dir,
+    installed_version,
     install_from_git,
     install_from_zip,
     is_installed,
@@ -333,9 +334,9 @@ def install_plugin(plugin_id: str, force: bool = False) -> dict:
     if not expected_sha:
         return {"ok": False, "error": "发布包缺少 SHA256，拒绝安装"}
     if is_installed(plugin_id) and not force:
-        installed_version = str((load_lock().get("plugins") or {}).get(plugin_id, {}).get("version") or "")
-        if installed_version and not version_at_least(item.get("version") or "0.0.0", installed_version):
-            return {"ok": True, "detail": "已经是最新版本", "version": installed_version}
+        installed_ver = installed_version(plugin_id)
+        if installed_ver and not version_at_least(item.get("version") or "0.0.0", installed_ver):
+            return {"ok": True, "detail": "已经是最新版本", "version": installed_ver}
 
     temp_dir = PROJECT_DIR / "data" / "test" / "plugin_downloads"
     temp_dir.mkdir(parents=True, exist_ok=True)
@@ -398,9 +399,25 @@ def installed_summary() -> dict:
     lock = load_lock()
     for plugin_id, entry in (lock.get("plugins") or {}).items():
         directory = installed_plugin_dir(plugin_id)
+        manifest_version = ""
+        manifest_source = ""
+        if directory.is_dir():
+            try:
+                manifest = read_manifest(directory)
+                if manifest:
+                    data = normalize_manifest(manifest, fallback_id=plugin_id)
+                    manifest_version = str(data.get("version") or "")
+                    manifest_source = str(data.get("source") or "")
+            except Exception:
+                pass
         result[plugin_id] = {
-            "version": entry.get("version") or result.get(plugin_id, {}).get("version", ""),
-            "source": entry.get("source") or result.get(plugin_id, {}).get("source", ""),
+            # 磁盘上的 plugin.json 才是实际运行代码的版本；lock 只是安装记录。
+            "version": (manifest_version
+                        or entry.get("version")
+                        or result.get(plugin_id, {}).get("version", "")),
+            "source": (entry.get("source")
+                       or manifest_source
+                       or result.get(plugin_id, {}).get("source", "")),
             "sha256": entry.get("sha256") or "",
             "installed": directory.is_dir(),
             "updated_at": entry.get("updated_at"),

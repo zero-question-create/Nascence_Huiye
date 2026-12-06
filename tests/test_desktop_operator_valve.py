@@ -35,6 +35,14 @@ class FakeBackend:
 
 
 class DesktopOperatorValveTest(unittest.TestCase):
+    def setUp(self):
+        # 单测不读真实桌面/Steam 清单，避免测试时抢用户前台。
+        self._suggest = mock.patch(
+            "plugins.desktop.targets.suggest_names", return_value=[]
+        )
+        self._suggest.start()
+        self.addCleanup(self._suggest.stop)
+
     def test_aci_id_resolves_to_ref(self):
         actions = [
             '{"action":"click","id":"e1"}',
@@ -121,7 +129,8 @@ class DesktopOperatorValveTest(unittest.TestCase):
         ]
         executed = []
 
-        def fake_execute(plugin, backend, action, window=0, prefer="", registry=None):
+        def fake_execute(plugin, backend, action, window=0, prefer="", registry=None,
+                         shot_state=None):
             executed.append(action)
             return {"ok": True, "ref": action.get("ref"), "detail": "执行了"}
 

@@ -117,6 +117,30 @@ def is_installed(plugin_id: str) -> bool:
     return (installed_plugin_dir(plugin_id) / MANIFEST_NAME).is_file()
 
 
+def installed_version(plugin_id: str) -> str:
+    """已安装插件实际代码的版本：以磁盘上的 plugin.json 为准。
+
+    plugins.lock.json 只是安装元数据，可能停留在首次 bootstrap 的版本；
+    如果拿它当“已安装版本”，插件页会永远显示 1.0.0 并误报可更新。
+    """
+    directory = installed_plugin_dir(plugin_id)
+    try:
+        manifest = read_manifest(directory)
+        if manifest:
+            data = normalize_manifest(manifest, fallback_id=plugin_id)
+            version = str(data.get("version") or "").strip()
+            if version:
+                return version
+    except Exception:
+        pass
+    try:
+        return str(
+            (load_lock().get("plugins") or {}).get(plugin_id, {}).get("version") or ""
+        )
+    except Exception:
+        return ""
+
+
 def _safe_extract(zip_path: Path, destination: Path) -> None:
     destination = destination.resolve()
     with zipfile.ZipFile(zip_path) as archive:
