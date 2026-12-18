@@ -48,12 +48,6 @@ if not exist "%VENV_PY%" (
 :venv_ready
 echo [OK] Virtual env found
 
-:: ---------- 确保默认插件（拆分仓库）----------
-if not exist "%PROJECT_DIR%\plugins\qq_napcat\plugin.py" (
-    powershell -Command "Write-Host 'Default plugins not found, installing...' -ForegroundColor Yellow"
-    "%VENV_PY%" "%PROJECT_DIR%\tools\install_bootstrap.py" --required-only
-)
-
 :: ---------- 确保插件市场使用的内部 Git ----------
 if not exist "%PROJECT_DIR%\run\lib\git\cmd\git.exe" (
     if not exist "%PROJECT_DIR%\run\lib\git\using_system_git.txt" (

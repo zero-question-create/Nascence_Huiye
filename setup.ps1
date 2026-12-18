@@ -60,14 +60,7 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "[!] Internal Git install failed; plugin marketplace updates will fall back to system git."
 }
 
-# ---------- 2c. Bootstrap plugins (split repos) ----------
-if (Test-Path "$ProjectDir\config\plugin_bootstrap.json") {
-    Write-Host "[*] Installing default plugins..."
-    & "$ProjectDir\venv\Scripts\python.exe" "$ProjectDir\tools\install_bootstrap.py" --required-only
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "[!] Some default plugins were not installed; open the control panel community page to retry."
-    }
-}
+# ---------- 2c. 默认插件为空：只保留内部 Git，不再自动安装插件 ----------
 
 # ---------- 3. Download Ollama (Windows) ----------
 $ollamaComplete = $false
