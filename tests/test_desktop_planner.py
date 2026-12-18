@@ -79,6 +79,17 @@ class VerifierTest(unittest.TestCase):
         verdict = verifier.verify_done("看看最前面的程序", "是 Cent Browser", plugin)
         self.assertTrue(verdict["ok"])
 
+    def test_done_inspection_task_not_treated_as_open(self):
+        plugin = mock.Mock()
+        plugin._find_app_window.return_value = 0
+        verdict = verifier.verify_done(
+            "看看《魔法少女的魔女审判》的窗口有没有打开，把结果告诉我",
+            "游戏窗口已经打开，标题是 manosaba",
+            plugin,
+        )
+        self.assertTrue(verdict["ok"])
+        plugin._find_app_window.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

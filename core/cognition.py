@@ -1270,6 +1270,25 @@ async def _run_action_decision(loop, thought_text, should_speak, talk_sent,
         return None
     detail = result.get("detail") or ""
 
+    # 软件正在执行上一个任务时，不再接受新的 app_do。
+    # 语言层每轮都会看到旧回执和旧念头；如果只靠提示词约束，
+    # 它会把同一件事换个说法再交一次，动作层就重复前面的动作。
+    if action == "app_do":
+        target_id = str(result.get("app_id") or "").strip()
+        actionable = [app for app in action_apps if app.get("actionable")]
+        if target_id:
+            busy = any(
+                str(app.get("id") or "") == target_id and app.get("busy")
+                for app in actionable
+            )
+        else:
+            busy = bool(actionable) and all(
+                bool(app.get("busy")) for app in actionable
+            )
+        if busy:
+            append_log("[动作抉择] 跳过 app_do：软件正在执行上一个任务，等回执")
+            return None
+
     # app_do 与媒体发送保留动作签名冷却；软件动作交给通用动作阀，
     # 它会在“界面/上下文确实变化”时允许合法重复（例如重新打开有 NEW 的会话）。
     if action in ("app_do", "image", "sticker", "send_clipboard"):

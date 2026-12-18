@@ -1,0 +1,3 @@
+# Windows 批处理必须使用 CRLF，否则 cmd 解析 goto/括号块会错乱。
+*.bat text eol=crlf
+*.cmd text eol=crlf

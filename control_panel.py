@@ -39,6 +39,19 @@ if sys.platform == "linux":
     os.environ.setdefault("GTK_IM_MODULE", "fcitx")
     os.environ.setdefault("XMODIFIERS", "@im=fcitx")
 
+if sys.platform == "win32":
+    try:
+        import PyQt5 as _pyqt5_pkg
+        _pyqt_plugins = Path(_pyqt5_pkg.__file__).resolve().parent / "Qt5" / "plugins"
+        if _pyqt_plugins.is_dir():
+            # 外部若已有错误 QT_PLUGIN_PATH，仍要覆盖为 PyQt5 自带插件目录。
+            os.environ["QT_PLUGIN_PATH"] = str(_pyqt_plugins)
+            _qt_platforms = _pyqt_plugins / "platforms"
+            if _qt_platforms.is_dir():
+                os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(_qt_platforms)
+    except Exception:
+        pass
+
 from PyQt5.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont, QIcon, QTextCursor
 from PyQt5.QtWidgets import (

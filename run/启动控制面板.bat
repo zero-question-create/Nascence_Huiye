@@ -59,6 +59,9 @@ if not exist "%PROJECT_DIR%\run\lib\git\cmd\git.exe" (
     if not exist "%PROJECT_DIR%\run\lib\git\using_system_git.txt" (
         powershell -Command "Write-Host 'Internal Git not found, installing...' -ForegroundColor Yellow"
         powershell -ExecutionPolicy Bypass -File "%PROJECT_DIR%\run\install_git.ps1"
+        if errorlevel 1 (
+            powershell -Command "Write-Host '[WARN] Internal Git install failed; plugin marketplace will fall back to system git.' -ForegroundColor Yellow"
+        )
     )
 )
 

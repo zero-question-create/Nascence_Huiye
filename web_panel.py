@@ -277,6 +277,11 @@ def _collect_stats() -> dict:
     data["init_elapsed"] = round(panel.RUNTIME.init_elapsed(), 1)
     data["shutting_down"] = panel.RUNTIME.shutdown_requested
     try:
+        from core.llm_interface import api_key_status
+        data["api_status"] = api_key_status()
+    except Exception:
+        data["api_status"] = ""
+    try:
         import qq_bot
         data["napcat_connected"] = qq_bot._napcat_websocket is not None
         data["qq_identity"] = qq_bot.get_qq_identity()
@@ -1238,6 +1243,23 @@ def run(host=None, port=None, open_browser=False):
         except (ValueError, OSError):
             pass
 
+    def _disable_console_quick_edit():
+        """避免控制台进入选择模式后把整个面板进程冻住。"""
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+            mode = ctypes.c_uint()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                # ENABLE_QUICK_EDIT_MODE = 0x0040
+                kernel32.SetConsoleMode(handle, mode.value & ~0x0040)
+        except Exception:
+            pass
+
+
     def _init_core():
         try:
             panel.RUNTIME.initialize()
@@ -1247,6 +1269,7 @@ def run(host=None, port=None, open_browser=False):
             BUS.task_error.emit(f"核心初始化失败：{panel.format_error(str(e))}")
 
     async def _main():
+        _disable_console_quick_edit()
         _install_graceful_exception_handler(asyncio.get_running_loop())
         # shutdown_timeout 默认 60s：aiohttp 会为尚未关闭的长连接等满超时，
         # 多条叠加后正是实测的 120 秒"关不掉"。真正断开由下面主动 close_all 完成，

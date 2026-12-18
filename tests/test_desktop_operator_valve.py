@@ -35,6 +35,21 @@ class FakeBackend:
 
 
 class DesktopOperatorValveTest(unittest.TestCase):
+    def test_click_coordinates_have_distinct_targets(self):
+        first = desktop_operator._valve_target(
+            None, {"action": "click_at", "x": 10, "y": 20},
+        )
+        second = desktop_operator._valve_target(
+            None, {"action": "click_at", "x": 30, "y": 40},
+        )
+        self.assertEqual(first, "point:10,20")
+        self.assertNotEqual(first, second)
+
+    def test_only_task_can_authorize_repeat(self):
+        self.assertTrue(desktop_operator._explicit_repeat_task("继续玩这个游戏"))
+        self.assertTrue(desktop_operator._explicit_repeat_task("再试一次"))
+        self.assertFalse(desktop_operator._explicit_repeat_task("打开记事本"))
+
     def setUp(self):
         # 单测不读真实桌面/Steam 清单，避免测试时抢用户前台。
         self._suggest = mock.patch(

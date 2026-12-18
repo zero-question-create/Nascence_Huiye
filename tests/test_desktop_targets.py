@@ -46,6 +46,38 @@ class DesktopTargetTest(unittest.TestCase):
         self.assertTrue(result["ambiguous"])
         self.assertGreaterEqual(len(result["candidates"]), 2)
 
+    def test_window_alias_matches_steam_game(self):
+        window = {
+            "hwnd": 7, "title": "manosaba", "class": "UnityWndClass",
+            "pid": 123, "visible": True, "rect": [0, 0, 2560, 1440],
+        }
+        desktop = targets.Target(
+            kind="desktop", name="魔法少女的魔女审判",
+            appid=3101040, path=r"C:\fake\game.url",
+        )
+        steam = targets.Target(
+            kind="steam", name="Magical Girl Witch Trials", appid=3101040,
+            extra={"installdir": "manosaba_game"},
+        )
+        with mock.patch.object(targets.uia, "list_windows", return_value=[window]), \
+             mock.patch.object(
+                 targets.uia, "process_image",
+                 return_value=r"C:\Steam\steamapps\common\manosaba_game\manosaba.exe",
+             ), mock.patch.object(
+                 targets, "_desktop_shortcuts", return_value=[desktop]
+             ), mock.patch.object(
+                 targets, "_steam_apps", return_value=[steam]
+             ), mock.patch.object(
+                 targets, "_desktop_icons", return_value=[]
+             ), mock.patch.object(
+                 targets, "_builtin_apps", return_value=[]
+             ):
+            result = targets.resolve_target("打开游戏《魔女审判》", include_windows=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["target"].kind, "window")
+        self.assertEqual(result["target"].hwnd, 7)
+        self.assertEqual(result["target"].appid, 3101040)
+
     def test_launch_existing_window_focuses(self):
         target = targets.Target(kind="window", name="Steam", hwnd=7)
         with mock.patch.object(targets, "_focus") as focus:

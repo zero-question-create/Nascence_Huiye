@@ -132,8 +132,10 @@ try {
     }
     $SourceRoot = Split-Path -Parent (Split-Path -Parent $Found.FullName)
     if (Test-Path $GitRoot) { Remove-Item $GitRoot -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $GitRoot) | Out-Null
-    Copy-Item -Path (Join-Path $SourceRoot "*") -Destination $GitRoot -Recurse -Force
+    New-Item -ItemType Directory -Force -Path $GitRoot | Out-Null
+    foreach ($Item in Get-ChildItem -Path $SourceRoot -Force) {
+        Copy-Item -Path $Item.FullName -Destination (Join-Path $GitRoot $Item.Name) -Recurse -Force
+    }
     if (-not (Test-GitReady)) {
         Write-Host "[ERROR] Internal git install failed."
         exit 1

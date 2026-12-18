@@ -9,6 +9,7 @@ import aiofiles
 import asyncio
 import subprocess
 import tempfile
+import time
 from collections import OrderedDict
 #import requests    # 使用网络访问链接LLM（已弃用）
 from openai import OpenAI
@@ -33,6 +34,44 @@ client_ = OpenAI(
 
 MODEL = config["primary_model"]
 MODEL_ = config["secondary_model"]
+
+# 认证失败/占位 Key 保护：避免每次认知循环都发 401 请求刷爆日志。
+_PLACEHOLDER_KEYS = {
+    "", "YOUR_API_KEY_HERE", "YOUR_API_KEY", "sk-xxx", "sk-your-key",
+    "none", "null", "changeme",
+}
+_auth_backoff_until = 0.0
+_auth_logged_keys = set()
+_auth_lock = threading.Lock()
+_placeholder_warned = False
+
+
+def _key_looks_valid(key: str) -> bool:
+    key = str(key or "").strip()
+    if key.lower() in _PLACEHOLDER_KEYS:
+        return False
+    if key.upper().startswith("YOUR_"):
+        return False
+    return True
+
+
+def _key_for_profile(profile: LLMProfile = None) -> str:
+    if profile is not None:
+        try:
+            return str(profile.resolved().api_key or "")
+        except Exception:
+            return ""
+    return str(config.get("primary_api_key") or "")
+
+
+def api_key_status() -> str:
+    """给面板/日志用的配置提示；不暴露 Key 内容。"""
+    if not _key_looks_valid(config.get("primary_api_key") or ""):
+        return "未配置有效的 primary API Key，请在配置页填写后再使用对话/思考功能"
+    with _auth_lock:
+        if time.time() < _auth_backoff_until:
+            return "API 认证失败，已暂停请求 60 秒；请检查 API Key 与 Base URL"
+    return ""
 
 # 插件行为 LLM 的客户端缓存：{(base_url, api_key): OpenAI}
 # 同一插件每轮都会调用一次行为思考，不能每次都新建客户端。
@@ -65,7 +104,10 @@ def reload_clients():
     无需重启进程。正在飞行中的请求不受影响，后续调用使用新客户端；
     模块级名字在函数内是调用时解析的，因此重绑定后各处引用自动生效。
     """
-    global client, client_, MODEL, MODEL_
+    global client, client_, MODEL, MODEL_, _auth_backoff_until
+    _auth_backoff_until = 0.0
+    with _auth_lock:
+        _auth_logged_keys.clear()
     client = OpenAI(
         api_key=config.get("primary_api_key"),
         base_url=config.get("primary_base_url"),
@@ -176,6 +218,19 @@ def call_api_thinking(messages, max_tokens=None, thinking=True, timeout=None, pr
     语言层的思考过程；默认仍只返回 content。
     timeout: 单次请求超时（秒）。默认 60 秒，避免网络挂起把认知循环与关停一起拖住。
     """
+    global _placeholder_warned, _auth_backoff_until
+    api_key = _key_for_profile(profile)
+    if not _key_looks_valid(api_key):
+        if not _placeholder_warned:
+            _placeholder_warned = True
+            append_log(
+                "[API] 未配置有效的 API Key（当前是占位值/空值），"
+                "已跳过请求。请到控制面板配置页填写 primary_api_key。"
+            )
+        return (None, "") if return_reasoning else None
+    with _auth_lock:
+        if time.time() < _auth_backoff_until:
+            return (None, "") if return_reasoning else None
     resolved = profile.resolved() if profile is not None else None
     model = (resolved.model if resolved is not None else None) or MODEL
     temperature = resolved.temperature if resolved is not None else 0.1
@@ -221,7 +276,23 @@ def call_api_thinking(messages, max_tokens=None, thinking=True, timeout=None, pr
         return content.strip() if content else None
     except Exception as e:
         PROBE.bump("llm.errors")
-        print(f"[API Error] {e}")
+        err_text = str(e)
+        lower = err_text.lower()
+        if any(token in lower for token in (
+            "401", "unauthorized", "authentication", "invalid_api_key",
+            "invalid api key",
+        )):
+            with _auth_lock:
+                _auth_backoff_until = time.time() + 60.0
+            log_key = f"{model}|{config.get('primary_base_url')}"
+            if log_key not in _auth_logged_keys:
+                _auth_logged_keys.add(log_key)
+                append_log(
+                    "[API] 认证失败（401）：请检查配置页的 API Key 与 Base URL。"
+                    "已暂停请求 60 秒，避免高频重试刷日志。"
+                )
+        else:
+            print(f"[API Error] {e}")
         return (None, "") if return_reasoning else None
 
 def decompose_input(user_input: str) -> tuple:
@@ -654,7 +725,8 @@ async def describe_image_from_path(image_path: str, prompt: str = None, max_char
         _record_usage("vision", response)
         content = response.choices[0].message.content
         # 推理型视觉模型可能把 token 全花在 reasoning 上，full 模式空结果时扩容重试一次。
-        if full and len(str(content or "").strip()) < 20 and int(max_tokens) < 6000:
+        # 只判断“完全为空”：像网格坐标 C8 这种极短但有效的答案不能触发重试。
+        if full and not str(content or "").strip() and int(max_tokens) < 6000:
             with PROBE.timed("vision.ms"):
                 response = await _vision_call(max(4000, int(max_tokens) * 2))
             _record_usage("vision", response)

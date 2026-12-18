@@ -33,6 +33,10 @@ class AppContext:
         self._lock = threading.RLock()
         self._max_lines = max(5, int(max_lines)) if max_lines else _max_lines_from_config()
         self._entries: deque = deque(maxlen=self._max_lines)
+        # 可视窗口（游戏/Unity/自绘界面）的逐步解读单独放一条有界队列：
+        # 动作层每步写入，认知循环从 snapshot 读取；不覆盖、不等待，
+        # 也不会把普通软件的未读/对话上下文挤掉。
+        self._visual_entries: deque = deque(maxlen=8)
         self._notifications: dict = {}
         self._states: dict = {}
         # 未读提醒只在数量变化时进上下文，避免每轮都把“90条未读”
@@ -74,6 +78,27 @@ class AppContext:
             real_ts = clock.to_real_time(clock.now())
             self._states[key] = (real_ts, f"[现在] {text}")
 
+    def remember_visual(self, source: str, text: str, summary: str = "") -> None:
+        """动作层每步截图后回传：完整可读文字 + 一句画面描述。
+
+        单独有界队列，不进入 latest_line()，避免动作层被剧情正文干扰；
+        认知循环通过 snapshot() 把它作为 pinned 上下文读取。
+        """
+        source = str(source or "").strip()
+        text = str(text or "").strip()
+        summary = str(summary or "").strip()
+        if not text and not summary:
+            return
+        head = f"{source}画面" if source else "画面"
+        line = f"[现在] {head}：{summary or '（没有场景描述）'}"
+        if text:
+            line += f"\n画面文字：{text}"
+        with self._lock:
+            if self._visual_entries and self._visual_entries[-1][1] == line:
+                return
+            real_ts = clock.to_real_time(clock.now())
+            self._visual_entries.append((real_ts, line))
+
     def state_text(self, key: str) -> str:
         with self._lock:
             item = self._states.get(str(key or "").strip())
@@ -99,6 +124,7 @@ class AppContext:
             lines = list(self._states.values())
             lines.extend((real_ts, text) for text in self._notifications.values())
             lines.extend(self._entries)
+            lines.extend(self._visual_entries)
             return lines
 
     def texts(self) -> List[str]:
@@ -124,11 +150,15 @@ class AppContext:
 
     def has_context(self) -> bool:
         with self._lock:
-            return bool(self._states or self._notifications or self._entries)
+            return bool(
+                self._states or self._notifications
+                or self._entries or self._visual_entries
+            )
 
     def clear(self):
         with self._lock:
             self._entries.clear()
+            self._visual_entries.clear()
             self._notifications.clear()
             self._states.clear()
             self._unread_notified.clear()
@@ -532,14 +562,30 @@ class AppContext:
                 plugin = self._plugin_for(app_id) if app_id else None
                 if plugin is None:
                     # 模型没写 app_id 时，优先选声明了“可动手”的软件，
-                    # 而不是当前正开着的聊天软件。
+                    # 而不是当前正开着的聊天软件；正在执行任务的软件放到后面，
+                    # 避免认知层在旧回执上反复交同一件事。
+                    idle = None
                     for candidate in self._plugins():
                         try:
-                            if candidate.available_for_actions():
-                                plugin = candidate
-                                break
+                            if not candidate.available_for_actions():
+                                continue
+                            state = candidate.app_status()
+                            if state.get("busy"):
+                                continue
+                            idle = candidate
+                            break
                         except Exception:
                             continue
+                    plugin = idle
+                if plugin is None:
+                    try:
+                        if any(
+                            candidate.available_for_actions()
+                            for candidate in self._plugins()
+                        ):
+                            return self._fail("电脑正在执行上一个任务，等完成后再交新任务")
+                    except Exception:
+                        pass
                 if plugin is None:
                     plugin = self._plugin_for(self.current_app)
                 if plugin is None:
