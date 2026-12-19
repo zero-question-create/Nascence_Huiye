@@ -3,6 +3,6 @@
 
 BOT_NAME = "辉夜"   # 机器人的名字
 
-# 宿主版本与插件 API 版本。插件 manifest 用它做兼容性校验。
-NHY_VERSION = "0.9.9"
-PLUGIN_API_VERSION = 1
+# 宿主版本与插件 API 版本统一由 core/version.py 管理；
+# 这里保留导出，兼容旧调用方和插件。
+from core.version import NHY_VERSION, PLUGIN_API_VERSION

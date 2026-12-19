@@ -23,7 +23,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional
 
-from config.constants import NHY_VERSION, PLUGIN_API_VERSION
+from core.version import NHY_VERSION, PLUGIN_API_VERSION
 from core.plugin_manifest import (
     MANIFEST_NAME,
     normalize_manifest,

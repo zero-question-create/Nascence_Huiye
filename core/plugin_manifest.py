@@ -13,7 +13,7 @@ import json
 import re
 from pathlib import Path
 
-from config.constants import NHY_VERSION, PLUGIN_API_VERSION
+from core.version import NHY_VERSION, PLUGIN_API_VERSION
 
 MANIFEST_NAME = "plugin.json"
 PLUGIN_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
