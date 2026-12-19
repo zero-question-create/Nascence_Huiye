@@ -888,6 +888,55 @@ async def handle_restart(request):
         )
 
 
+async def handle_update_check(request):
+    """扫描 GitHub 最新版本，只读检查。"""
+    force = str(request.query.get("force") or "").lower() in ("1", "true", "yes")
+    try:
+        from core import updater
+
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(
+            None, lambda: updater.check_for_update(force=force)
+        )
+        return web.json_response(result)
+    except Exception as exc:
+        return web.json_response(
+            {"ok": False, "error": panel.format_error(str(exc))}, status=200
+        )
+
+
+async def handle_update_apply(request):
+    """一键下载 GitHub 最新源码、只覆盖代码文件，然后重启面板。"""
+    denied = _community_guard(request)
+    if denied is not None:
+        return denied
+    if request.app.get("embedded"):
+        return web.json_response(
+            {"ok": False, "error": "终端聊天模式与面板共用一套进程，请退出终端后重新启动以更新"},
+            status=400,
+        )
+    try:
+        from core import updater
+
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(None, updater.apply_update)
+        if not result.get("ok"):
+            return web.json_response(result, status=400)
+        request.app["update_restart_event"] = True
+        request.app["restart_event"] = True
+
+        async def _later():
+            await asyncio.sleep(0.8)
+            request.app["stop_event"].set()
+
+        asyncio.create_task(_later())
+        return web.json_response(result)
+    except Exception as exc:
+        return web.json_response(
+            {"ok": False, "error": panel.format_error(str(exc))}, status=500
+        )
+
+
 async def handle_cognitive_start(request):
     """总览页：启动全局认知循环。"""
     try:
@@ -1022,6 +1071,8 @@ def _build_app():
     app.router.add_post("/api/community/uninstall", handle_community_uninstall)
     app.router.add_post("/api/community/import", handle_community_import)
     app.router.add_post("/api/restart", handle_restart)
+    app.router.add_get("/api/update/check", handle_update_check)
+    app.router.add_post("/api/update/apply", handle_update_apply)
     app.router.add_post("/api/cognitive/start", handle_cognitive_start)
     app.router.add_post("/api/cognitive/stop", handle_cognitive_stop)
     app.router.add_post("/api/save", handle_save)
@@ -1110,6 +1161,7 @@ class EmbeddedPanelServer:
         self.app = app
         app["stop_event"] = self.stop_event
         app["restart_event"] = False
+        app["update_restart_event"] = False
         app["panel_lock"] = self.lock
         app["embedded"] = True
 
@@ -1221,6 +1273,7 @@ def run(host=None, port=None, open_browser=False):
     # 让 /api/shutdown 处理器能触达同一个停止信号
     app["stop_event"] = stop_event
     app["restart_event"] = False
+    app["update_restart_event"] = False
     app["panel_lock"] = lock
 
     def _on_signal(*_):
@@ -1316,6 +1369,15 @@ def run(host=None, port=None, open_browser=False):
             except Exception:
                 pass
             args = [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
+            # Docker 内当前进程就是容器 PID 1：execv 原地换成新代码，
+            # 不能只 Popen + 退出，否则容器会停掉/留下双进程。
+            in_container = (
+                os.path.exists("/.dockerenv")
+                or os.environ.get("CONTAINER") == "docker"
+            )
+            if in_container:
+                logging.info("容器内更新重启：execv 重新加载 web_panel.py")
+                os.execv(sys.executable, args)
             kwargs = {
                 "cwd": str(PROJECT_DIR),
                 "close_fds": True,

@@ -604,6 +604,15 @@ PAGE_HTML = r"""<!DOCTYPE html>
       <textarea id="m-inject" placeholder="输入要注入的消息/记忆（第一人称）"></textarea>
       <div class="row" style="margin-top:8px"><button class="act" id="btnInject">注入并保存</button></div>
     </div>
+    <div class="panel">
+      <h3>检查更新</h3>
+      <div class="hint">自动读取 GitHub 最新版本；发现新版本后可一键下载并重启面板。更新只覆盖程序代码，不会覆盖你的配置、记忆、插件和数据。</div>
+      <div id="nhyUpdateStatus" class="hint">尚未检查更新。</div>
+      <div class="row" style="margin-top:8px">
+        <button class="act" id="btnUpdateCheck">重新检查</button>
+        <button class="act" id="btnUpdateApply" disabled>一键更新并重启</button>
+      </div>
+    </div>
   </section>
 </main>
 
@@ -1979,6 +1988,76 @@ $('btnInject').onclick = async () => {
   catch(e){ toast('失败：'+e.message); }
 };
 
+let nhyUpdateInfo = null;
+function renderNhyUpdateStatus(d){
+  const el = $('nhyUpdateStatus');
+  const btn = $('btnUpdateApply');
+  if(!el || !btn) return;
+  if(!d){ el.textContent='尚未检查更新。'; btn.disabled=true; return; }
+  const mode = d.mode === 'docker' ? 'Docker 容器' : '本地';
+  if(d.ok === false){
+    el.textContent = '检查更新失败：' + (d.error || '未知错误');
+    btn.disabled = true;
+    return;
+  }
+  if(d.has_update){
+    el.textContent = '发现新版本 v' + d.latest + '（当前 v' + d.current + '，' + mode + '）';
+    btn.disabled = !d.can_update;
+  }else{
+    el.textContent = '当前已是最新版本 v' + d.current + '（' + mode + '）';
+    btn.disabled = true;
+  }
+}
+async function checkNhyUpdate(force){
+  const el = $('nhyUpdateStatus');
+  if(el && force) el.textContent = '正在连接 GitHub 检查更新…';
+  try{
+    const d = await getJSON('/api/update/check' + (force ? '?force=1' : ''));
+    nhyUpdateInfo = d;
+    renderNhyUpdateStatus(d);
+  }catch(e){
+    nhyUpdateInfo = null;
+    if(el) el.textContent = '检查更新失败：' + e.message;
+    const btn = $('btnUpdateApply'); if(btn) btn.disabled = true;
+  }
+}
+async function waitForPanelRestart(){
+  for(let i=0;i<90;i++){
+    await new Promise(resolve=>setTimeout(resolve,1000));
+    try{
+      const r = await fetch('/api/stats', {cache:'no-store'});
+      if(r.ok){
+        showUpdate('重启完成，正在刷新页面…');
+        setTimeout(()=>location.reload(), 600);
+        return;
+      }
+    }catch(e){}
+  }
+  hideUpdate();
+  toast('更新完成，但等待重启超时，请手动刷新页面');
+}
+async function applyNhyUpdate(){
+  if(!nhyUpdateInfo || !nhyUpdateInfo.has_update || !nhyUpdateInfo.can_update){
+    toast('当前没有可更新版本'); return;
+  }
+  if(!confirm('将更新到 v' + nhyUpdateInfo.latest + ' 并重启面板，继续吗？')) return;
+  const btn = $('btnUpdateApply');
+  btn.disabled = true;
+  showUpdate('正在下载并更新到 v' + nhyUpdateInfo.latest + '…');
+  try{
+    const r = await post('/api/update/apply', {});
+    showUpdate('更新完成：v' + (r.to || nhyUpdateInfo.latest) + '，正在重启面板…');
+    toast(r.detail || '更新完成，正在重启');
+    await waitForPanelRestart();
+  }catch(e){
+    hideUpdate();
+    btn.disabled = false;
+    toast('更新失败：' + e.message);
+  }
+}
+$('btnUpdateCheck').onclick = () => checkNhyUpdate(true);
+$('btnUpdateApply').onclick = applyNhyUpdate;
+
 $('btnTheme').onclick = () => {
   applyTheme(themeMode === 'follow' ? 'light' : (themeMode === 'light' ? 'dark' : 'follow'));
 };
@@ -2014,7 +2093,9 @@ loadPluginPages();
 layoutNav();
 loadCommunityConfig();
 loadCommunity(false);
+checkNhyUpdate(false);
 setInterval(refreshStats, 500);
+setInterval(() => checkNhyUpdate(false), 30 * 60 * 1000);
 // 插件页签随插件运行状态出现/消失（签名不变时不重建）。
 setInterval(loadPluginPages, 2000);
 // 插件页显示时轮询运行状态：自动启动/初始化完成后按钮会自动变成“停止”。
