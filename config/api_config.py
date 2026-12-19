@@ -59,6 +59,8 @@ DEFAULT_CONFIG = {
     "community_github_user": "",            # 可选：只检索某个账号下的 nhy-plugin 仓库
     "community_topic": "nhy-plugin",
     "community_cache_seconds": 600,
+    "community_auto_refresh_seconds": 300,   # 后台自动扫描插件目录间隔（秒）
+    "update_auto_check_seconds": 300,        # 后台自动检查核心更新间隔（秒）
     "community_install_enabled": True,
     "community_allow_git": True,            # 没有 Release ZIP 时用内部 git clone
     "community_max_zip_mb": 200,

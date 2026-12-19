@@ -1102,6 +1102,76 @@ def _existing_panel_ready(host: str, port: int) -> bool:
         return False
 
 
+def _auto_refresh_seconds(key: str, default: float = 300.0) -> float:
+    try:
+        from config.api_config import config
+        return max(30.0, float(config.get(key) or default))
+    except Exception:
+        return default
+
+
+async def _auto_refresh_loop(stop_event=None):
+    """后台持续扫描：插件目录 + 核心更新；失败按指数退避自动重试。"""
+    loop = asyncio.get_running_loop()
+    now = time.time()
+    next_plugin = now + 2.0
+    next_update = now + 3.0
+    plugin_fail = 0
+    update_fail = 0
+    while not (stop_event is not None and stop_event.is_set()):
+        now = time.time()
+        if now >= next_plugin:
+            ok = False
+            detail = ""
+            try:
+                from core import plugin_market
+
+                result = await loop.run_in_executor(
+                    None, lambda: plugin_market.get_catalog(force=True)
+                )
+                ok = bool(result.get("plugins")) and not result.get("error") and not result.get("stale")
+                detail = str(result.get("error") or "")
+            except Exception as exc:
+                detail = str(exc)
+            if ok:
+                if plugin_fail:
+                    logger.info("[自动刷新] 插件目录已恢复")
+                plugin_fail = 0
+                next_plugin = now + _auto_refresh_seconds("community_auto_refresh_seconds")
+            else:
+                plugin_fail += 1
+                if plugin_fail == 1:
+                    logger.info("[自动刷新] 插件目录扫描失败，将自动重试：%s", detail[:120])
+                delay = min(300.0, 15.0 * (2 ** min(plugin_fail - 1, 4)))
+                next_plugin = now + delay
+        if now >= next_update:
+            ok = False
+            detail = ""
+            try:
+                from core import updater
+
+                result = await loop.run_in_executor(
+                    None, lambda: updater.check_for_update(force=True)
+                )
+                ok = bool(result.get("ok"))
+                detail = str(result.get("error") or "")
+            except Exception as exc:
+                detail = str(exc)
+            if ok:
+                if update_fail:
+                    logger.info("[自动刷新] 版本检查已恢复")
+                update_fail = 0
+                next_update = now + _auto_refresh_seconds("update_auto_check_seconds")
+            else:
+                update_fail += 1
+                if update_fail == 1:
+                    logger.info("[自动刷新] 版本检查失败，将自动重试：%s", detail[:120])
+                delay = min(300.0, 15.0 * (2 ** min(update_fail - 1, 4)))
+                next_update = now + delay
+        wake = min(next_plugin, next_update) - time.time()
+        await asyncio.sleep(max(0.5, min(5.0, wake)))
+
+
 class EmbeddedPanelServer:
     """在终端聊天进程内启动 Web 控制面板（共享同一个 Runtime）。
 
@@ -1178,9 +1248,11 @@ class EmbeddedPanelServer:
             "嵌入式控制面板已启动：%s（与终端共享认知循环）", self.url
         )
         self.ready.set()
+        scanner_task = asyncio.create_task(_auto_refresh_loop(self.stop_event))
 
         while not self.stop_event.is_set():
             await asyncio.sleep(0.3)
+        scanner_task.cancel()
 
         logging.getLogger("WebPanel").info("嵌入式控制面板正在关闭…")
         HUB.notify({"type": "shutdown"})
@@ -1342,9 +1414,11 @@ def run(host=None, port=None, open_browser=False):
 
         # 核心初始化放后台线程：面板先可用，不阻塞首屏
         threading.Thread(target=_init_core, name="PanelInit", daemon=True).start()
+        scanner_task = asyncio.create_task(_auto_refresh_loop(stop_event))
 
         while not stop_event.is_set():
             await asyncio.sleep(0.3)
+        scanner_task.cancel()
 
         logging.info("收到退出信号，正在停止服务并保存数据…")
         # 关停顺序很重要：

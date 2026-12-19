@@ -746,6 +746,7 @@ function renderMarkdown(src){
 
 let communityCache = [];
 let communityInstalled = {};
+let communityLastSig = '';
 let currentCommunityId = '';
 function versionTuple(v){ return String(v||'0').split(/[.+-]/).slice(0,3).map(x=>parseInt(x||'0',10)||0); }
 function versionNewer(a,b){
@@ -753,19 +754,28 @@ function versionNewer(a,b){
   for(let i=0;i<3;i++){ if(x[i]!==y[i]) return x[i]>y[i]; }
   return false;
 }
-async function loadCommunity(force=false){
+async function loadCommunity(force=false, silent=false){
   const grid = $('communityGrid');
-  if(grid && !grid.children.length) grid.innerHTML = '<div class="hint">正在加载插件目录…</div>';
+  if(grid && !grid.children.length && !silent) grid.innerHTML = '<div class="hint">正在加载插件目录…</div>';
   try{
     const d = await getJSON('/api/community/plugins' + (force?'?refresh=1':''));
     if(!d.ok) throw new Error(d.error || '目录读取失败');
-    communityCache = d.plugins || [];
-    communityInstalled = d.installed || {};
+    const nextPlugins = d.plugins || [];
+    const nextInstalled = d.installed || {};
+    const sig = JSON.stringify({
+      p: nextPlugins.map(x=>[x.id,x.version,x.name,x.description]),
+      i: nextInstalled,
+    });
+    if(silent && !force && sig === communityLastSig) return;
+    communityCache = nextPlugins;
+    communityInstalled = nextInstalled;
+    communityLastSig = sig;
     $('communityEmpty').style.display = communityCache.length ? 'none' : 'block';
-    if(d.error) toast('社区目录：' + d.error);
+    if(d.error && !silent) toast('社区目录：' + d.error);
     renderCommunityGrid();
     if(currentCommunityId) openCommunity(currentCommunityId);
   }catch(e){
+    if(silent) return;
     toast('社区目录读取失败：' + e.message);
     if(grid) grid.innerHTML = '<div class="hint">社区目录读取失败：' + escHtml(e.message) + '</div>';
   }
@@ -2095,7 +2105,11 @@ loadCommunityConfig();
 loadCommunity(false);
 checkNhyUpdate(false);
 setInterval(refreshStats, 500);
-setInterval(() => checkNhyUpdate(false), 30 * 60 * 1000);
+setInterval(() => checkNhyUpdate(false), 30 * 1000);
+setInterval(() => {
+  const page = $('page-community');
+  if(page && page.classList.contains('active')) loadCommunity(false, true);
+}, 60 * 1000);
 // 插件页签随插件运行状态出现/消失（签名不变时不重建）。
 setInterval(loadPluginPages, 2000);
 // 插件页显示时轮询运行状态：自动启动/初始化完成后按钮会自动变成“停止”。

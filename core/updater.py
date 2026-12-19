@@ -25,7 +25,8 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 REPO = os.environ.get("NHY_UPDATE_REPO", "zero-question-create/Nascence_Huiye").strip("/")
 BRANCH = os.environ.get("NHY_UPDATE_BRANCH", "main").strip() or "main"
 USER_AGENT = "Nascence-Huiye-Updater/1.0"
-CHECK_TTL = 60.0
+CHECK_TTL = 300.0
+ERROR_TTL = 15.0
 
 _UPDATE_LOCK = threading.Lock()
 _CHECK_CACHE = {"at": 0.0, "data": None}
@@ -105,13 +106,28 @@ def check_for_update(force: bool = False) -> dict:
     now = time.time()
     if not force:
         cached = _CHECK_CACHE.get("data")
-        if cached and now - float(_CHECK_CACHE.get("at") or 0) < CHECK_TTL:
-            return dict(cached)
+        if cached:
+            ttl = CHECK_TTL if cached.get("ok") else ERROR_TTL
+            if now - float(_CHECK_CACHE.get("at") or 0) < ttl:
+                return dict(cached)
     current = NHY_VERSION
     try:
-        latest = _version_from_text(_request_text(_raw_version_url(), timeout=20.0))
+        latest = ""
+        last_error = None
+        for url in (
+            _raw_version_url(),
+            f"https://github.com/{REPO}/raw/refs/heads/{BRANCH}/core/version.py",
+            f"https://cdn.jsdelivr.net/gh/{REPO}@{BRANCH}/core/version.py",
+        ):
+            try:
+                latest = _version_from_text(_request_text(url, timeout=15.0))
+                if latest:
+                    break
+                last_error = UpdateError("GitHub 返回的 core/version.py 中没有 NHY_VERSION")
+            except Exception as exc:
+                last_error = exc
         if not latest:
-            raise UpdateError("GitHub 返回的 core/version.py 中没有 NHY_VERSION")
+            raise last_error or UpdateError("无法读取 GitHub 最新版本")
         has_update = _version_tuple(latest) > _version_tuple(current)
         data = {
             "ok": True,
@@ -133,7 +149,7 @@ def check_for_update(force: bool = False) -> dict:
         _CHECK_CACHE["data"] = dict(data)
         return data
     except Exception as exc:
-        return {
+        data = {
             "ok": False,
             "current": current,
             "latest": "",
@@ -146,6 +162,9 @@ def check_for_update(force: bool = False) -> dict:
             "checked_at": now,
             "error": str(exc),
         }
+        _CHECK_CACHE["at"] = now
+        _CHECK_CACHE["data"] = dict(data)
+        return data
 
 
 def _allowed(rel: str) -> bool:
