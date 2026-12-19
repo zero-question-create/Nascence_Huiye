@@ -15,10 +15,12 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
 
+from core.github_net import FetchError, fetch_first
 from core.version import NHY_VERSION
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -60,8 +62,19 @@ def _headers() -> dict:
     }
 
 
-def _request_bytes(url: str, timeout: float = 30.0) -> bytes:
-    request = urllib.request.Request(url, headers=_headers())
+def _github_token() -> str:
+    try:
+        from config.api_config import config
+        return str(config.get("community_github_token") or "").strip()
+    except Exception:
+        return ""
+
+
+def _request_bytes(url: str, timeout: float = 30.0, headers: dict = None) -> bytes:
+    merged = _headers()
+    if headers:
+        merged.update(headers)
+    request = urllib.request.Request(url, headers=merged)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.read()
@@ -101,6 +114,48 @@ def _archive_url() -> str:
     return f"https://codeload.github.com/{REPO}/zip/refs/heads/{BRANCH}"
 
 
+def _version_sources() -> list:
+    """版本检查源：GitHub API 与镜像并行竞速（不放会拖满超时的串行链）。"""
+    raw = _raw_version_url()
+    api_headers = {"Accept": "application/vnd.github.raw"}
+    token = _github_token()
+    if token:
+        api_headers["Authorization"] = f"Bearer {token}"
+    ref = urllib.parse.quote(BRANCH, safe="")
+    return [
+        (
+            f"https://api.github.com/repos/{REPO}/contents/core/version.py?ref={ref}",
+            api_headers,
+        ),
+        (f"https://gh-proxy.com/{raw}", None),
+        (f"https://ghproxy.net/{raw}", None),
+        (raw, None),
+        (
+            f"https://github.com/{REPO}/raw/refs/heads/{BRANCH}/core/version.py",
+            None,
+        ),
+        (f"https://cdn.jsdelivr.net/gh/{REPO}@{BRANCH}/core/version.py", None),
+    ]
+
+
+def _validate_version_bytes(data: bytes):
+    return _version_from_text(data.decode("utf-8", errors="replace")) or None
+
+
+def _fetch_latest_version() -> str:
+    try:
+        version, _url = fetch_first(
+            _version_sources(),
+            timeout=5.0,
+            deadline=7.5,
+            validate=_validate_version_bytes,
+            user_agent=USER_AGENT,
+        )
+        return str(version)
+    except FetchError as exc:
+        raise UpdateError(f"GitHub 请求失败：{exc}") from exc
+
+
 def check_for_update(force: bool = False) -> dict:
     """扫描 GitHub 分支上的 core/version.py，判断是否存在更新版本。"""
     now = time.time()
@@ -112,22 +167,9 @@ def check_for_update(force: bool = False) -> dict:
                 return dict(cached)
     current = NHY_VERSION
     try:
-        latest = ""
-        last_error = None
-        for url in (
-            _raw_version_url(),
-            f"https://github.com/{REPO}/raw/refs/heads/{BRANCH}/core/version.py",
-            f"https://cdn.jsdelivr.net/gh/{REPO}@{BRANCH}/core/version.py",
-        ):
-            try:
-                latest = _version_from_text(_request_text(url, timeout=15.0))
-                if latest:
-                    break
-                last_error = UpdateError("GitHub 返回的 core/version.py 中没有 NHY_VERSION")
-            except Exception as exc:
-                last_error = exc
+        latest = _fetch_latest_version()
         if not latest:
-            raise last_error or UpdateError("无法读取 GitHub 最新版本")
+            raise UpdateError("GitHub 返回的 core/version.py 中没有 NHY_VERSION")
         has_update = _version_tuple(latest) > _version_tuple(current)
         data = {
             "ok": True,
@@ -273,14 +315,29 @@ def apply_update(project_dir: Path = None, zip_source: Path = None,
             zip_path = Path(zip_source) if zip_source else temp_root / "update.zip"
             if zip_source is None:
                 last_error = None
-                for url in (
-                    _archive_url(),
-                    f"https://github.com/{REPO}/archive/refs/heads/{BRANCH}.zip",
+                api_headers = _headers()
+                token = _github_token()
+                if token:
+                    api_headers["Authorization"] = f"Bearer {token}"
+                archive = f"https://github.com/{REPO}/archive/refs/heads/{BRANCH}.zip"
+                for url, headers in (
+                    (_archive_url(), None),
+                    (f"https://gh-proxy.com/{_archive_url()}", None),
+                    (
+                        f"https://api.github.com/repos/{REPO}/zipball/{BRANCH}",
+                        api_headers,
+                    ),
+                    (f"https://gh-proxy.com/{archive}", None),
+                    (archive, None),
                 ):
                     try:
-                        zip_path.write_bytes(_request_bytes(url, timeout=120.0))
-                        last_error = None
-                        break
+                        zip_path.write_bytes(
+                            _request_bytes(url, timeout=25.0, headers=headers)
+                        )
+                        if zipfile.is_zipfile(zip_path):
+                            last_error = None
+                            break
+                        last_error = UpdateError("更新包不是有效 ZIP")
                     except Exception as exc:
                         last_error = exc
                 if last_error is not None:

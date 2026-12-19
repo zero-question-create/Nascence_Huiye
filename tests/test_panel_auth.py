@@ -147,6 +147,7 @@ class PanelAuthTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("r.ok || r.status === 401", web_page.PAGE_HTML)
         self.assertIn("initAuthUi()", web_page.PAGE_HTML)
         self.assertIn("NHY_PANEL_TOKEN", web_page.LOGIN_HTML)
+        self.assertIn("面板返回了非 JSON 响应", web_page.PAGE_HTML)
 
 
 if __name__ == "__main__":

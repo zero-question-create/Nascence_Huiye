@@ -21,14 +21,40 @@ class UpdaterTest(unittest.TestCase):
 
     def test_check_for_update_compares_github_version(self):
         with mock.patch.object(
-            updater, "_request_text",
-            return_value='NHY_VERSION = "9.9.9"\n',
+            updater, "_fetch_latest_version", return_value="9.9.9",
         ):
             result = updater.check_for_update(force=True)
         self.assertTrue(result["ok"])
         self.assertTrue(result["has_update"])
         self.assertEqual(result["latest"], "9.9.9")
         updater._CHECK_CACHE["data"] = None
+
+    def test_version_sources_include_api_and_mirror(self):
+        with mock.patch.object(updater, "_github_token", return_value="tok"):
+            sources = updater._version_sources()
+        urls = [url for url, _headers in sources]
+        self.assertTrue(any("api.github.com" in u for u in urls))
+        self.assertTrue(any(u.startswith("https://gh-proxy.com/") for u in urls))
+        self.assertTrue(any(u.startswith("https://raw.githubusercontent.com/") for u in urls))
+        api = next(h for u, h in sources if "api.github.com" in u)
+        self.assertEqual(api["Authorization"], "Bearer tok")
+        for url, headers in sources:
+            if "gh-proxy.com" in url or "ghproxy.net" in url:
+                self.assertIsNone(headers)
+
+    def test_fetch_latest_version_wraps_network_error(self):
+        from core.github_net import FetchError
+        with mock.patch("core.updater.fetch_first",
+                        side_effect=FetchError("所有更新源均不可用")):
+            with self.assertRaises(updater.UpdateError) as ctx:
+                updater._fetch_latest_version()
+        self.assertIn("GitHub 请求失败", str(ctx.exception))
+
+    def test_archive_fallback_keeps_zip_validation(self):
+        self.assertTrue(updater._archive_url().startswith("https://codeload.github.com/"))
+        self.assertFalse(updater._allowed("config/api_config.json"))
+        self.assertTrue(updater._allowed("config/api_config.py"))
+        self.assertTrue(updater._allowed("config/api_config.example.json"))
 
     def test_apply_update_keeps_user_data_and_plugins(self):
         with tempfile.TemporaryDirectory() as temp:

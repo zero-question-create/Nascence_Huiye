@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Optional
 
 from config.api_config import config
+from core.github_net import FetchError, fetch_first
 from core.plugin_install import (
     installed_plugin_dir,
     installed_version,
@@ -83,7 +84,42 @@ def _request_json(url: str, timeout: float = 20.0) -> dict:
         raise MarketError(f"GitHub 请求失败：{exc}") from exc
 
 
+def _raw_request_sources(url: str) -> list:
+    """raw.githubusercontent 直连在部分网络会挂起，改由 API/镜像并行兜底。"""
+    if not url.startswith("https://raw.githubusercontent.com/"):
+        return [(url, None)]
+    sources = []
+    tail = url[len("https://raw.githubusercontent.com/"):]
+    parts = tail.split("/", 3)
+    if len(parts) == 4:
+        owner, repo, branch, path = parts
+        api_headers = _github_headers()
+        api_headers["Accept"] = "application/vnd.github.raw"
+        api_url = (
+            f"https://api.github.com/repos/{owner}/{repo}/contents/"
+            f"{urllib.parse.quote(path, safe='/')}"
+            f"?ref={urllib.parse.quote(branch, safe='')}"
+        )
+        sources.append((api_url, api_headers))
+    sources.append((f"https://gh-proxy.com/{url}", None))
+    sources.append((f"https://ghproxy.net/{url}", None))
+    sources.append((url, None))
+    return sources
+
+
 def _request_text(url: str, timeout: float = 20.0) -> str:
+    if url.startswith("https://raw.githubusercontent.com/"):
+        try:
+            value, _source = fetch_first(
+                _raw_request_sources(url),
+                timeout=min(float(timeout), 4.5),
+                deadline=min(float(timeout), 6.0),
+                validate=lambda data: data.decode("utf-8", errors="replace") or None,
+                user_agent=USER_AGENT,
+            )
+            return str(value)
+        except FetchError as exc:
+            raise MarketError(f"GitHub 请求失败：{exc}") from exc
     request = urllib.request.Request(url, headers=_github_headers())
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return response.read().decode("utf-8", errors="replace")

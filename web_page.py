@@ -667,15 +667,31 @@ function toast(text){
   const el = $('toast'); el.textContent = text; el.style.display = 'block';
   setTimeout(()=> el.style.display = 'none', 2500);
 }
+async function parseJsonResponse(r){
+  const text = await r.text();
+  try{
+    return text ? JSON.parse(text) : {};
+  }catch(e){
+    if(r.status === 401) throw new Error('请先登录（登录会话可能已过期）');
+    if(r.status >= 500) throw new Error('面板暂时不可用或网关超时（HTTP ' + r.status + '）');
+    throw new Error('面板返回了非 JSON 响应（HTTP ' + r.status + '）');
+  }
+}
 async function post(url, body){
   const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'},
                              body: JSON.stringify(body||{})});
-  const data = await r.json().catch(()=>({}));
+  const data = await parseJsonResponse(r);
   if(!r.ok || data.ok === false) throw new Error(data.error || ('HTTP '+r.status));
   return data;
 }
 async function getJSON(url){
-  const r = await fetch(url); return await r.json();
+  const r = await fetch(url, {cache:'no-store'});
+  const data = await parseJsonResponse(r);
+  if(r.status === 401 && data.auth_required){
+    location.reload();
+    throw new Error('请先登录');
+  }
+  return data;
 }
 
 // ===== 插件社区 / README 渲染（对齐 Nascence_Huiye_Server 的 Markdown 语言）=====
