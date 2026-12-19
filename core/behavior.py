@@ -64,7 +64,14 @@ def behavior_user_content(points: str, new_state: dict = None, body_state: str =
 
 def _prepare_memories(memories: list, keywords: list = None, pinned: list = None,
                       timestamps: list = None, pinned_timestamps: list = None) -> list:
-    """按重构前 verbalize 的规则整理记忆：pinned 优先、关键词过滤、时间排序、去重。"""
+    """按重构前 verbalize 的规则整理记忆：pinned 优先、关键词过滤、时间排序、去重。
+
+    所有条目的相对时间标签在这里按真实时间戳重算，避免 AppContext/短期想法
+    写入时的“[现在]”“[刚刚]”标签永久冻结，导致提示词里时间前后矛盾。
+    """
+    def _content_key(m):
+        return re.sub(r"^\[[^\]]*\]\s*", "", str(m or ""))
+
     pinned = list(pinned or [])
     pinned_set = set(pinned)
     if pinned_timestamps is None:
@@ -73,6 +80,13 @@ def _prepare_memories(memories: list, keywords: list = None, pinned: list = None
         pinned_ts_list = list(pinned_timestamps) + [None] * max(0, len(pinned) - len(pinned_timestamps))
 
     ts = list(timestamps) if timestamps is not None else [None] * len(memories)
+    time_by_key = {}
+    for mem, t in zip(memories, ts):
+        if t is not None:
+            time_by_key[_content_key(mem)] = t
+    for mem, t in zip(pinned, pinned_ts_list):
+        if t is not None:
+            time_by_key[_content_key(mem)] = t
 
     # 普通记忆：剔除 pinned 条目（pinned 后续无条件保留）
     normal = []
@@ -111,9 +125,6 @@ def _prepare_memories(memories: list, keywords: list = None, pinned: list = None
         merged.reverse()
 
     # 全局内容查重：pinned 条目优先保留；重复内容只保留一条
-    def _content_key(m):
-        return re.sub(r"^\[[^\]]*\]\s*", "", m)
-
     seen_content = set()
     deduped = []
     for m in merged:
@@ -139,7 +150,21 @@ def _prepare_memories(memories: list, keywords: list = None, pinned: list = None
         deduped = unique
     except Exception:
         pass
-    return deduped
+
+    from utils.time_phrases import get_relative_time_phrase
+    relabeled = []
+    for item in deduped:
+        key = _content_key(item)
+        ts_value = time_by_key.get(key)
+        if ts_value is None:
+            relabeled.append(item)
+            continue
+        try:
+            phrase = get_relative_time_phrase(float(ts_value))
+            relabeled.append(f"[{phrase}] {key}")
+        except (TypeError, ValueError, OSError):
+            relabeled.append(item)
+    return relabeled
 
 
 class BehaviorEngine:

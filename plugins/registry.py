@@ -63,26 +63,8 @@ _DEFAULT_PLUGIN = {
 }
 
 DEFAULT_CONFIG = {
-    "active": "qq_napcat",
-    "plugins": {
-        "qq_napcat": {**copy.deepcopy(_DEFAULT_PLUGIN), "enabled": True},
-        "wechat": copy.deepcopy(_DEFAULT_PLUGIN),
-        "web": copy.deepcopy(_DEFAULT_PLUGIN),
-        "bilibili": copy.deepcopy(_DEFAULT_PLUGIN),
-        "browser": {**copy.deepcopy(_DEFAULT_PLUGIN), "enabled": True},
-        "skills": {**copy.deepcopy(_DEFAULT_PLUGIN), "enabled": True},
-        "desktop": {
-            **copy.deepcopy(_DEFAULT_PLUGIN),
-            "enabled": True,
-            "autostart": True,
-            "action_include_reasoning": True,
-        },
-        "qq_desktop": {
-            **copy.deepcopy(_DEFAULT_PLUGIN),
-            "enabled": True,
-            "autostart": True,
-        },
-    },
+    "active": "",
+    "plugins": {},
 }
 
 _LOCK = threading.RLock()
@@ -134,11 +116,7 @@ def _normalize(raw: dict) -> dict:
     if not isinstance(plugins, dict):
         plugins = {}
 
-    defaults = _deep_copy(DEFAULT_CONFIG["plugins"])
-    for plugin_id, entry in defaults.items():
-        plugins[plugin_id] = _normalize_entry(plugins.get(plugin_id), entry)
-
-    # 自动发现的新插件：默认关闭，行为模型默认跟随全局。
+    # 只为实际安装/可发现的插件补默认条目；未安装插件不再预留配置。
     for plugin_id in _classes():
         if plugin_id not in plugins:
             plugins[plugin_id] = _deep_copy(_DEFAULT_PLUGIN)

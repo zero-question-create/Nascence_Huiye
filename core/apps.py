@@ -17,6 +17,7 @@ from typing import List, Tuple
 
 from config.api_config import config
 from core.virtual_clock import clock
+from utils.time_phrases import get_relative_time_phrase
 
 
 def _max_lines_from_config() -> int:
@@ -46,21 +47,38 @@ class AppContext:
         self._current_conversation = ""
 
     # ---------- 基础读写 ----------
-    def remember(self, text: str):
-        """插件/动作把“她现在看到的内容”送进主进程。"""
+    @staticmethod
+    def _timestamp(real_ts=None) -> float:
+        if real_ts is not None:
+            try:
+                return float(real_ts)
+            except (TypeError, ValueError):
+                pass
+        return clock.to_real_time(clock.now())
+
+    @staticmethod
+    def _format_line(real_ts: float, text: str) -> str:
+        """相对时间标签在每次读取时重算，避免旧条目永久写着“[现在]”。"""
+        try:
+            phrase = get_relative_time_phrase(float(real_ts))
+        except (TypeError, ValueError, OSError):
+            phrase = "现在"
+        return f"[{phrase}] {text}"
+
+    def remember(self, text: str, real_ts=None):
+        """插件/动作把“她现在看到的内容”送进主进程（保留真实发生时间）。"""
         text = str(text or "").strip()
         if not text:
             return
-        real_ts = clock.to_real_time(clock.now())
-        line = f"[现在] {text}"
+        ts = self._timestamp(real_ts)
         with self._lock:
             # 同一段内容被连续轮询重复送来时只保留一条；这不是消息去重，
             # 只挡住紧挨着的同一行，不会吞掉隔开的重复消息。
-            if self._entries and self._entries[-1][1] == line:
+            if self._entries and self._entries[-1][1] == text:
                 return
-            self._entries.append((real_ts, line))
+            self._entries.append((ts, text))
 
-    def remember_state(self, key: str, text: str):
+    def remember_state(self, key: str, text: str, real_ts=None):
         """按 key 保存“当前状态”，同 key 覆盖而不是追加。
 
         桌面概览、任务进度这类每轮都成立的状态用这个接口，
@@ -75,10 +93,10 @@ class AppContext:
             if not text:
                 self._states.pop(key, None)
                 return
-            real_ts = clock.to_real_time(clock.now())
-            self._states[key] = (real_ts, f"[现在] {text}")
+            self._states[key] = (self._timestamp(real_ts), text)
 
-    def remember_visual(self, source: str, text: str, summary: str = "") -> None:
+    def remember_visual(self, source: str, text: str, summary: str = "",
+                        real_ts=None) -> None:
         """动作层每步截图后回传：完整可读文字 + 一句画面描述。
 
         单独有界队列，不进入 latest_line()，避免动作层被剧情正文干扰；
@@ -90,19 +108,21 @@ class AppContext:
         if not text and not summary:
             return
         head = f"{source}画面" if source else "画面"
-        line = f"[现在] {head}：{summary or '（没有场景描述）'}"
+        body = f"{head}：{summary or '（没有场景描述）'}"
         if text:
-            line += f"\n画面文字：{text}"
+            body += f"\n画面文字：{text}"
+        ts = self._timestamp(real_ts)
         with self._lock:
-            if self._visual_entries and self._visual_entries[-1][1] == line:
+            if self._visual_entries and self._visual_entries[-1][1] == body:
                 return
-            real_ts = clock.to_real_time(clock.now())
-            self._visual_entries.append((real_ts, line))
+            self._visual_entries.append((ts, body))
 
     def state_text(self, key: str) -> str:
         with self._lock:
             item = self._states.get(str(key or "").strip())
-            return item[1] if item else ""
+        if not item:
+            return ""
+        return self._format_line(item[0], item[1])
 
     def forget_prefix(self, prefixes) -> int:
         """删除以指定前缀开头的追加条目（不动 states / 其他插件上下文）。"""
@@ -120,11 +140,16 @@ class AppContext:
     def snapshot(self) -> List[Tuple[float, str]]:
         """返回 (时间戳, 文本)，供行为思考作为 pinned 记忆。"""
         with self._lock:
-            real_ts = clock.to_real_time(clock.now())
-            lines = list(self._states.values())
-            lines.extend((real_ts, text) for text in self._notifications.values())
-            lines.extend(self._entries)
-            lines.extend(self._visual_entries)
+            now_ts = clock.to_real_time(clock.now())
+            lines = []
+            for ts, text in self._states.values():
+                lines.append((ts, self._format_line(ts, text)))
+            for text in self._notifications.values():
+                lines.append((now_ts, self._format_line(now_ts, text)))
+            for ts, text in self._entries:
+                lines.append((ts, self._format_line(ts, text)))
+            for ts, text in self._visual_entries:
+                lines.append((ts, self._format_line(ts, text)))
             return lines
 
     def texts(self) -> List[str]:
@@ -136,11 +161,16 @@ class AppContext:
     def latest_line(self) -> str:
         with self._lock:
             if self._notifications:
-                return next(iter(self._notifications.values()))
+                text = next(iter(self._notifications.values()))
+                return self._format_line(
+                    clock.to_real_time(clock.now()), text
+                )
             if self._entries:
-                return self._entries[-1][1]
+                ts, text = self._entries[-1]
+                return self._format_line(ts, text)
             if self._states:
-                return max(self._states.values(), key=lambda item: item[0])[1]
+                ts, text = max(self._states.values(), key=lambda item: item[0])
+                return self._format_line(ts, text)
         return ""
 
     def last_content_ts(self) -> float:
@@ -375,21 +405,32 @@ class AppContext:
         # 不再写进 pinned 记忆；否则同一句“电脑刚失败过”会每轮出现。
         if res.get("silent"):
             return detail or "没有新内容"
-        content = res.get("content_lines") or []
-        if isinstance(content, str):
-            content = [content]
+        timed_content = res.get("timed_content_lines")
+        if not isinstance(timed_content, list) or not timed_content:
+            timed_content = res.get("content_lines") or []
+        if isinstance(timed_content, str):
+            timed_content = [timed_content]
         try:
-            content = list(content)
+            timed_content = list(timed_content)
         except TypeError:
-            content = []
+            timed_content = []
         if detail:
             self.remember(detail)
-        for line in content[:12]:
-            text = str(line or "").strip()
+        for item in timed_content[:12]:
+            ts = None
+            text = ""
+            if isinstance(item, dict):
+                ts = item.get("ts", item.get("real_ts"))
+                text = item.get("text") or item.get("line") or ""
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                ts, text = item[0], item[1]
+            else:
+                text = item
+            text = str(text or "").strip()
             if text:
-                self.remember(text)
+                self.remember(text, real_ts=ts)
         pieces = [detail] if detail else []
-        pieces.extend(str(x) for x in content[:3] if str(x or "").strip())
+        pieces.extend(str(x) for x in timed_content[:3] if str(x or "").strip())
         return "；".join(p for p in pieces if p) or "没有新内容"
 
     def _fail(self, message: str) -> str:

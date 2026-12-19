@@ -77,6 +77,14 @@ def normalize_manifest(data: dict, fallback_id: str = "") -> dict:
         api_version = int(data.get("api_version") or PLUGIN_API_VERSION)
     except (TypeError, ValueError):
         api_version = PLUGIN_API_VERSION
+    raw_templates = data.get("config_templates")
+    config_templates = {}
+    if isinstance(raw_templates, dict):
+        for dest, source in raw_templates.items():
+            dest_text = str(dest or "").strip().replace("\\", "/")
+            source_text = str(source or "").strip().replace("\\", "/")
+            if dest_text and source_text:
+                config_templates[dest_text] = source_text
     return {
         "id": plugin_id,
         "name": str(data.get("name") or data.get("label") or plugin_id).strip(),
@@ -97,6 +105,7 @@ def normalize_manifest(data: dict, fallback_id: str = "") -> dict:
         "license": str(data.get("license") or "").strip(),
         "source": str(data.get("source") or "").strip(),
         "trusted": bool(data.get("trusted", False)),
+        "config_templates": config_templates,
     }
 
 

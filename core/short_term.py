@@ -96,6 +96,12 @@ class ShortTermMemory:
             self._limit = new_limit
             self._items = deque(items, maxlen=new_limit)
 
+    @staticmethod
+    def _format_item(item) -> str:
+        real_ts, prefix, text = item
+        phrase = get_relative_time_phrase(float(real_ts))
+        return f"[{phrase}] {prefix}：{text}"
+
     def add_thought(self, text: str, said: bool, ts: float = None):
         """记录一条自己的近期想法。said=True 表示说出口，False 表示只在心里想。"""
         text = str(text or "").strip()
@@ -103,25 +109,29 @@ class ShortTermMemory:
             return
         virtual_ts = clock.now() if ts is None else ts
         real_ts = clock.to_real_time(virtual_ts)
-        phrase = get_relative_time_phrase(real_ts)
         prefix = "我说" if said else "我想"
-        line = f"[{phrase}] {prefix}：{text}"
+        entry = (real_ts, prefix, text)
+        line = self._format_item(entry)
         with self._lock:
             # 近重复念头不再反复占窗口；否则模型会把同一句当作“最近想法”回灌。
             if self._items:
                 try:
                     from core.repetition import similarity
-                    last_ts, last_line = self._items[-1]
-                    if real_ts - float(last_ts) < 180 and similarity(line, last_line) >= 0.90:
+                    last_line = self._format_item(self._items[-1])
+                    if real_ts - float(self._items[-1][0]) < 180 and similarity(line, last_line) >= 0.90:
                         return
                 except Exception:
                     pass
-            self._items.append((real_ts, line))
+            self._items.append(entry)
 
     def recent(self) -> List[Tuple[float, str]]:
-        """返回 (真实时间戳, 带时间标签的想法)，按时间升序。"""
+        """返回 (真实时间戳, 带时间标签的想法)，按时间升序。
+
+        标签每次读取时按当前时间重算，避免旧想法永久停留在“[刚刚]”。
+        """
         with self._lock:
-            return list(self._items)
+            items = list(self._items)
+        return [(float(item[0]), self._format_item(item)) for item in items]
 
     def texts(self) -> List[str]:
         return [text for _, text in self.recent()]

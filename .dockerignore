@@ -18,12 +18,11 @@ venv/
 dist/
 build/
 
-# 敏感与私有配置：默认全排除，只保留代码入口、插件引导清单和示例模板
+# 敏感与私有配置：默认全排除，只保留代码入口和插件引导清单
 config/*
 !config/api_config.py
 !config/constants.py
 !config/plugin_bootstrap.json
-!config/*.example.json
 **/.env*
 
 # 运行时数据与日志：只保留冷启动提示词，其余本地数据一律不进镜像

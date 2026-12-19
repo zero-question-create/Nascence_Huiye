@@ -30,6 +30,7 @@ from core.plugin_manifest import (
     read_manifest,
     validate_manifest,
 )
+from core.plugin_config import ensure_plugin_entry, remove_plugin_entry
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 PLUGIN_ROOT = PROJECT_DIR / "plugins"
@@ -111,6 +112,64 @@ def remove_lock(plugin_id: str) -> None:
 
 def installed_plugin_dir(plugin_id: str) -> Path:
     return PLUGIN_ROOT / str(plugin_id)
+
+
+def _config_templates(manifest: dict) -> dict:
+    """返回安全校验后的 {config 相对路径: 插件内模板相对路径}。"""
+    raw = manifest.get("config_templates")
+    result = {}
+    if not isinstance(raw, dict):
+        return result
+    for dest, source in raw.items():
+        dest_text = str(dest or "").strip().replace("\\", "/")
+        source_text = str(source or "").strip().replace("\\", "/")
+        if not dest_text or not source_text:
+            continue
+        dest_path = Path(dest_text)
+        source_path = Path(source_text)
+        if dest_path.is_absolute() or source_path.is_absolute():
+            continue
+        if ".." in dest_path.parts or ".." in source_path.parts:
+            continue
+        result[dest_path.as_posix()] = source_path.as_posix()
+    return result
+
+
+def _provision_plugin_configs(plugin_root: Path, manifest: dict) -> list:
+    """安装/更新时按插件清单补建缺失的默认配置，绝不覆盖用户已有配置。"""
+    created = []
+    root = Path(plugin_root).resolve()
+    config_root = CONFIG_DIR.resolve()
+    for dest_rel, source_rel in _config_templates(manifest).items():
+        source = (root / source_rel).resolve()
+        if source != root and root not in source.parents:
+            continue
+        if not source.is_file():
+            continue
+        dest = (config_root / dest_rel).resolve()
+        if config_root not in dest.parents:
+            continue
+        if dest.exists():
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, dest)
+        created.append(dest)
+    return created
+
+
+def _remove_plugin_configs(plugin_root: Path, manifest: dict, backup_root: Path) -> list:
+    """卸载时把插件配置移入卸载备份目录。"""
+    moved = []
+    config_root = CONFIG_DIR.resolve()
+    for dest_rel in _config_templates(manifest):
+        dest = (config_root / dest_rel).resolve()
+        if config_root not in dest.parents or not dest.is_file():
+            continue
+        backup = backup_root / "_config" / dest_rel
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(dest), str(backup))
+        moved.append(dest_rel)
+    return moved
 
 
 def is_installed(plugin_id: str) -> bool:
@@ -270,7 +329,14 @@ def install_from_zip(
                 if backup is not None:
                     shutil.move(str(backup), str(target))
                 return {"ok": False, "error": error}
+            created_configs = _provision_plugin_configs(target, normalized)
+            ensure_plugin_entry(plugin_id)
         except Exception:
+            for created in locals().get("created_configs") or []:
+                try:
+                    Path(created).unlink(missing_ok=True)
+                except OSError:
+                    pass
             shutil.rmtree(target, ignore_errors=True)
             if backup is not None and backup.exists():
                 shutil.move(str(backup), str(target))
@@ -368,16 +434,24 @@ def uninstall_plugin(plugin_id: str, purge: bool = False) -> dict:
     target = installed_plugin_dir(plugin_id)
     if not target.exists():
         remove_lock(plugin_id)
+        remove_plugin_entry(plugin_id)
         return {"ok": True, "detail": "插件本来就没有安装"}
+    manifest = normalize_manifest(read_manifest(target), fallback_id=plugin_id)
     trash = STAGING_ROOT / "removed" / f"{plugin_id}_{int(time.time())}"
     trash.parent.mkdir(parents=True, exist_ok=True)
     try:
         shutil.move(str(target), str(trash))
     except Exception as exc:
         return {"ok": False, "error": f"卸载失败：{exc}"}
+    removed_configs = _remove_plugin_configs(trash, manifest, trash)
     remove_lock(plugin_id)
+    remove_plugin_entry(plugin_id)
+    detail = f"已卸载 {plugin_id}（备份在 {trash}）" if not purge else f"已卸载 {plugin_id}"
+    if removed_configs:
+        detail += f"；配置已移入备份：{'、'.join(removed_configs)}"
     return {
         "ok": True,
-        "detail": f"已卸载 {plugin_id}（备份在 {trash}）" if not purge else f"已卸载 {plugin_id}",
+        "detail": detail,
         "restart_required": True,
+        "config_files": removed_configs,
     }
