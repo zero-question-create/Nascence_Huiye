@@ -1,7 +1,7 @@
 # ==============================================================================
 # Nascence Huiye - Docker Compose 服务编排
 # 启动方式：
-#   cp .env.example .env   # 复制端口配置文件（默认 32123）
+#   cp .env.example .env   # 复制端口与登录口令配置（默认 32123）
 #   docker compose up -d   # 启动服务
 # ==============================================================================
 
@@ -19,8 +19,9 @@ services:
       # 微信桥接 WebSocket 端口（宿主机端口 : 容器端口）
       - "${WECHAT_PORT:-6701}:6701"
     environment:
-      # 容器内仅需传递 Web 端口变量，大模型/Ollama/QQ 等全部业务配置收敛在控制面板内可视化配置并保存至挂载卷
+      # 容器内仅需传递 Web 端口/登录口令，大模型/Ollama/QQ 等全部业务配置收敛在控制面板内可视化配置并保存至挂载卷
       - PANEL_PORT=32123
+      - NHY_PANEL_TOKEN=${NHY_PANEL_TOKEN:-}
       - CONTAINER=docker
     volumes:
       # 持久化数据、配置与日志目录挂载到宿主机当前目录

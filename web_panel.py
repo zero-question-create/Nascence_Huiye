@@ -23,6 +23,7 @@ import ipaddress
 import json
 import logging
 import os
+import secrets
 import signal
 import subprocess
 import sys
@@ -42,7 +43,7 @@ from aiohttp import web, WSMsgType, WSCloseCode
 import panel_runtime as panel
 from config.constants import BOT_NAME
 from utils.event_bus import BUS
-from web_page import PAGE_HTML
+from web_page import LOGIN_HTML, PAGE_HTML
 
 logger = logging.getLogger("WebPanel")
 
@@ -354,7 +355,8 @@ async def handle_plugin_page(request):
 
 async def handle_config_get(request):
     cfg = panel.load_panel_config()
-    safe = {k: v for k, v in cfg.items() if "key" not in k}
+    safe = {k: v for k, v in cfg.items() if "key" not in k and k != "panel_token"}
+    safe["_has_panel_token"] = bool(str(cfg.get("panel_token") or "").strip())
     safe["_has_primary_key"] = str(cfg.get("primary_api_key") or "").strip() not in ("", "YOUR_API_KEY_HERE")
     safe["_has_secondary_key"] = str(cfg.get("secondary_api_key") or "").strip() not in ("", "YOUR_API_KEY_HERE")
     safe["_has_embedding_key"] = bool(str(cfg.get("embedding_api_key") or "").strip())
@@ -594,13 +596,248 @@ async def handle_plugin_panel_action(request):
         return web.json_response({"ok": False, "error": panel.format_error(str(e))}, status=500)
 
 
+def _forwarded_client_hosts(request):
+    """提取反代传入的客户端地址（反代在本机回环时用它区分远程访问）。"""
+    hosts = []
+    xff = str(request.headers.get("X-Forwarded-For") or "")
+    for item in xff.split(","):
+        item = item.strip()
+        if item:
+            hosts.append(item)
+    for header in ("X-Real-IP", "CF-Connecting-IP", "True-Client-IP"):
+        value = str(request.headers.get(header) or "").strip()
+        if value:
+            hosts.append(value)
+    forwarded = str(request.headers.get("Forwarded") or "")
+    for entry in forwarded.split(","):
+        for part in entry.split(";"):
+            key, _, value = part.partition("=")
+            if key.strip().lower() != "for":
+                continue
+            raw = value.strip().strip('"')
+            if raw.startswith("["):
+                raw = raw[1:].split("]", 1)[0]
+            elif raw.count(":") == 1:
+                raw = raw.split(":", 1)[0]
+            if raw:
+                hosts.append(raw)
+    return hosts
+
+
 def _is_loopback(request) -> bool:
     try:
-        peer = request.transport.get_extra_info("peername")
+        peer = request.transport.get_extra_info("peername") if request.transport else None
         host = str((peer or ("", 0))[0])
-        return ipaddress.ip_address(host).is_loopback
+        if not ipaddress.ip_address(host).is_loopback:
+            return False
     except Exception:
         return False
+    # 反代可能在本机回环上：Host 或转发头指向外部时都按远程处理。
+    host_header = str(request.headers.get("Host") or "").split(",")[0].strip().lower()
+    if host_header:
+        host_name = host_header
+        if host_name.startswith("["):
+            host_name = host_name[1:].split("]", 1)[0]
+        elif host_name.count(":") == 1:
+            host_name = host_name.split(":", 1)[0]
+        if host_name != "localhost":
+            try:
+                if not ipaddress.ip_address(host_name).is_loopback:
+                    return False
+            except ValueError:
+                return False
+    for host in _forwarded_client_hosts(request):
+        try:
+            if not ipaddress.ip_address(host).is_loopback:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+def _token_equal(provided: str, expected: str) -> bool:
+    return hmac.compare_digest(
+        str(provided or "").encode("utf-8"),
+        str(expected or "").encode("utf-8"),
+    )
+
+
+_PANEL_SESSION_COOKIE = "nhy_session"
+_PANEL_SESSION_TTL = 7 * 24 * 3600
+_PANEL_SESSIONS = {}
+_PANEL_SESSION_LOCK = threading.Lock()
+
+
+def _panel_token() -> str:
+    try:
+        from config.api_config import config
+        return str(config.get("panel_token") or "").strip()
+    except Exception:
+        return ""
+
+
+def _request_token(request) -> str:
+    return str(
+        request.headers.get("X-NHY-Token")
+        or request.query.get("token")
+        or ""
+    ).strip()
+
+
+def _request_is_https(request) -> bool:
+    try:
+        if request.scheme == "https":
+            return True
+        proto = str(request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        return proto == "https"
+    except Exception:
+        return False
+
+
+def _cleanup_sessions(now: float = None) -> None:
+    now = time.time() if now is None else now
+    with _PANEL_SESSION_LOCK:
+        expired = [sid for sid, exp in _PANEL_SESSIONS.items() if exp <= now]
+        for sid in expired:
+            _PANEL_SESSIONS.pop(sid, None)
+
+
+def _create_session() -> str:
+    now = time.time()
+    _cleanup_sessions(now)
+    sid = secrets.token_urlsafe(32)
+    with _PANEL_SESSION_LOCK:
+        _PANEL_SESSIONS[sid] = now + _PANEL_SESSION_TTL
+    return sid
+
+
+def _session_valid(sid: str) -> bool:
+    sid = str(sid or "").strip()
+    if not sid:
+        return False
+    now = time.time()
+    with _PANEL_SESSION_LOCK:
+        expiry = _PANEL_SESSIONS.get(sid)
+        if expiry is None:
+            return False
+        if expiry <= now:
+            _PANEL_SESSIONS.pop(sid, None)
+            return False
+        return True
+
+
+def _request_authenticated(request, expected: str = None) -> bool:
+    expected = _panel_token() if expected is None else str(expected or "").strip()
+    if not expected:
+        return True
+    if _session_valid(request.cookies.get(_PANEL_SESSION_COOKIE, "")):
+        return True
+    provided = _request_token(request)
+    return bool(provided) and _token_equal(provided, expected)
+
+
+@web.middleware
+async def _panel_auth_middleware(request, handler):
+    """配置 panel_token 后，远程访问必须先登录；本机回环与健康检查直接放行。"""
+    expected = _panel_token()
+    if not expected:
+        return await handler(request)
+    path = request.path
+    if path in (
+        "/favicon.ico", "/login", "/api/auth/login",
+        "/api/auth/status", "/api/auth/logout",
+    ):
+        return await handler(request)
+    if _is_loopback(request) or _request_authenticated(request, expected):
+        return await handler(request)
+    if path in ("/", "/index.html"):
+        return web.Response(
+            text=LOGIN_HTML.replace("{{BOT_NAME}}", BOT_NAME),
+            content_type="text/html",
+            charset="utf-8",
+            status=200,
+        )
+    if path.startswith("/api/"):
+        return web.json_response(
+            {"ok": False, "error": "请先登录", "auth_required": True},
+            status=401,
+        )
+    return web.Response(text="请先登录", status=401)
+
+
+async def handle_login_page(request):
+    expected = _panel_token()
+    if not expected or _is_loopback(request) or _request_authenticated(request, expected):
+        raise web.HTTPFound("/")
+    return web.Response(
+        text=LOGIN_HTML.replace("{{BOT_NAME}}", BOT_NAME),
+        content_type="text/html",
+        charset="utf-8",
+    )
+
+
+async def handle_auth_login(request):
+    expected = _panel_token()
+    if not expected:
+        return web.json_response(
+            {"ok": False, "error": "面板未配置 panel_token，无法登录"},
+            status=400,
+        )
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if isinstance(body, dict):
+        provided = str(body.get("token") or "").strip()
+    else:
+        provided = ""
+    if not provided or not _token_equal(provided, expected):
+        await asyncio.sleep(0.4)
+        return web.json_response(
+            {"ok": False, "error": "管理口令不正确"}, status=401
+        )
+    sid = _create_session()
+    response = web.json_response({"ok": True})
+    response.set_cookie(
+        _PANEL_SESSION_COOKIE,
+        sid,
+        max_age=_PANEL_SESSION_TTL,
+        httponly=True,
+        samesite="Lax",
+        path="/",
+        secure=_request_is_https(request),
+    )
+    return response
+
+
+async def handle_auth_status(request):
+    expected = _panel_token()
+    local = _is_loopback(request)
+    if not expected:
+        return web.json_response({
+            "ok": True,
+            "configured": False,
+            "authenticated": True,
+            "requires_login": False,
+            "local_bypass": local,
+        })
+    authenticated = local or _request_authenticated(request, expected)
+    return web.json_response({
+        "ok": True,
+        "configured": True,
+        "authenticated": bool(authenticated),
+        "requires_login": not local,
+        "local_bypass": local,
+    })
+
+
+async def handle_auth_logout(request):
+    sid = request.cookies.get(_PANEL_SESSION_COOKIE, "")
+    with _PANEL_SESSION_LOCK:
+        _PANEL_SESSIONS.pop(sid, None)
+    response = web.json_response({"ok": True})
+    response.del_cookie(_PANEL_SESSION_COOKIE, path="/")
+    return response
 
 
 def _community_guard(request):
@@ -618,17 +855,17 @@ def _community_guard(request):
     if not enabled:
         return web.json_response({"ok": False, "error": "插件安装已在配置中关闭"}, status=403)
     expected = str(config.get("panel_token") or "").strip()
-    provided = (
-        request.headers.get("X-NHY-Token")
-        or request.query.get("token")
-        or ""
-    ).strip()
     if expected:
-        if not provided or not hmac.compare_digest(provided, expected):
-            return web.json_response({"ok": False, "error": "管理 token 不正确"}, status=403)
+        # 已登录的浏览器会话、X-NHY-Token / ?token= 都算通过；
+        # 本机回环仍免登录。
+        if not _is_loopback(request) and not _request_authenticated(request, expected):
+            return web.json_response(
+                {"ok": False, "error": "需要登录（管理口令不正确或会话已过期）"},
+                status=403,
+            )
     elif not _is_loopback(request):
         return web.json_response(
-            {"ok": False, "error": "远程安装插件需要先配置 panel_token"},
+            {"ok": False, "error": "远程管理操作需要先配置 panel_token"},
             status=403,
         )
     return None
@@ -1045,9 +1282,13 @@ async def handle_ws(request):
 # ---------- 启动 ----------
 
 def _build_app():
-    app = web.Application()
+    app = web.Application(middlewares=[_panel_auth_middleware])
     app.router.add_get("/", handle_index)
     app.router.add_get("/favicon.ico", handle_favicon)
+    app.router.add_get("/login", handle_login_page)
+    app.router.add_post("/api/auth/login", handle_auth_login)
+    app.router.add_get("/api/auth/status", handle_auth_status)
+    app.router.add_post("/api/auth/logout", handle_auth_logout)
     app.router.add_get("/api/stats", handle_stats)
     app.router.add_get("/api/panel/pages", handle_panel_pages)
     app.router.add_get("/api/plugin/page", handle_plugin_page)

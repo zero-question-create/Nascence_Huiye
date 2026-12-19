@@ -302,6 +302,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
     <span id="cognitiveBadge" class="badge off">认知循环：已停止</span>
     <span id="stateBadge" class="badge wait">加载中</span>
     <button id="btnTheme" class="theme-toggle" title="切换日间/夜间主题">跟随系统</button>
+    <button id="logoutBtn" class="theme-toggle" title="退出登录" style="display:none">退出登录</button>
     <button id="restartBtn" class="theme-toggle" title="保存数据并重启面板">重启面板</button>
     <button id="shutdownBtn" title="停止认知循环与全部插件服务、保存全部数据并退出面板">关闭面板</button>
   </div>
@@ -2036,7 +2037,8 @@ async function waitForPanelRestart(){
     await new Promise(resolve=>setTimeout(resolve,1000));
     try{
       const r = await fetch('/api/stats', {cache:'no-store'});
-      if(r.ok){
+      // 重启后内存会话失效，远程请求会得到 401；能返回 401 说明面板已重新提供服务。
+      if(r.ok || r.status === 401){
         showUpdate('重启完成，正在刷新页面…');
         setTimeout(()=>location.reload(), 600);
         return;
@@ -2095,6 +2097,20 @@ $('btnPluginReadme').onclick = async () => {
   }catch(e){ box.innerHTML = '<p class="hint">README 读取失败。</p>'; }
 };
 
+async function initAuthUi(){
+  try{
+    const d = await getJSON('/api/auth/status');
+    const btn = $('logoutBtn');
+    if(btn && d.requires_login && d.authenticated){
+      btn.style.display = '';
+      btn.onclick = async () => {
+        try{ await post('/api/auth/logout', {}); }catch(e){}
+        location.reload();
+      };
+    }
+  }catch(e){}
+}
+initAuthUi();
 connectWS();
 refreshStats();
 loadConfig();
@@ -2130,6 +2146,88 @@ setInterval(async () => {
     if(p) pluginPanelStatusValues(p);
   }catch(e){ /* 状态刷新失败不影响操作 */ }
 }, 3000);
+</script>
+</body>
+</html>
+"""
+
+LOGIN_HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nascence {{BOT_NAME}} · 登录</title>
+<link rel="icon" href="/favicon.ico" type="image/x-icon">
+<style>
+  :root{--bg:#0d1118;--panel:#141d2a;--border:#263247;--text:#e7edf6;--muted:#8493aa;
+        --accent:#2d6cdf;--accent2:#7eb0ff;--err:#e27777;}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;background:var(--bg);color:var(--text);
+       font:14px/1.5 "Noto Sans CJK SC","Microsoft YaHei",sans-serif;
+       display:flex;align-items:center;justify-content:center;padding:24px}
+  .login-card{width:min(380px,100%);background:var(--panel);border:1px solid var(--border);
+              border-radius:14px;padding:26px 24px 22px;box-shadow:0 18px 50px rgba(0,0,0,.35)}
+  .brand-title{font-size:19px;letter-spacing:2px;font-weight:800}
+  .brand-sub{color:var(--muted);font-size:12px;margin-top:3px}
+  .login-title{margin:22px 0 4px;font-size:16px;font-weight:700}
+  .login-hint{color:var(--muted);font-size:12px;margin-bottom:14px}
+  label{display:block;color:var(--muted);font-size:12px;margin:0 0 6px}
+  input{width:100%;background:#0f1621;border:1px solid #2a3850;border-radius:8px;
+        padding:10px 12px;color:var(--text);font:inherit;outline:none}
+  input:focus{border-color:var(--accent2);box-shadow:0 0 0 2px rgba(126,176,255,.16)}
+  button{margin-top:14px;width:100%;background:var(--accent);color:#fff;border:0;border-radius:8px;
+         padding:10px 16px;font:inherit;font-weight:700;cursor:pointer}
+  button:hover{filter:brightness(1.08)}
+  button:disabled{opacity:.6;cursor:not-allowed}
+  .login-error{color:var(--err);font-size:12px;min-height:18px;margin-top:10px}
+  .login-foot{color:var(--muted);font-size:11px;line-height:1.6;margin-top:14px;
+              border-top:1px solid var(--border);padding-top:10px}
+  @media (prefers-color-scheme:light){
+    :root{--bg:#f3f6fb;--panel:#ffffff;--border:#d8e1ee;--text:#1a2638;--muted:#66758a;
+          --accent:#2563c9;--accent2:#2563c9;--err:#c0392b}
+    input{background:#f7f9fc;border-color:#cfdae9;color:var(--text)}
+  }
+</style>
+</head>
+<body>
+  <main class="login-card">
+    <div class="brand-title">NASCENCE · {{BOT_NAME}}</div>
+    <div class="brand-sub">控制面板</div>
+    <div class="login-title">管理员登录</div>
+    <div class="login-hint">请输入配置的 panel_token 后进入控制面板。</div>
+    <form id="loginForm" autocomplete="off">
+      <label for="loginToken">管理口令</label>
+      <input id="loginToken" type="password" autocomplete="current-password" placeholder="panel_token" autofocus>
+      <button id="loginBtn" type="submit">登录</button>
+      <div class="login-error" id="loginError"></div>
+    </form>
+    <div class="login-foot">口令来源：环境变量 NHY_PANEL_TOKEN 或 config/api_config.json 的 panel_token。首次配置后需重启面板。</div>
+  </main>
+<script>
+const form = document.getElementById('loginForm');
+const input = document.getElementById('loginToken');
+const btn = document.getElementById('loginBtn');
+const err = document.getElementById('loginError');
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const token = input.value.trim();
+  if(!token){ err.textContent = '请输入管理口令'; return; }
+  err.textContent = '';
+  btn.disabled = true; btn.textContent = '登录中…';
+  try{
+    const response = await fetch('/api/auth/login', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({token}),
+    });
+    const data = await response.json().catch(()=>({}));
+    if(!response.ok || data.ok === false) throw new Error(data.error || '登录失败');
+    location.reload();
+  }catch(failure){
+    err.textContent = failure.message || '登录失败';
+    btn.disabled = false; btn.textContent = '登录';
+    input.focus(); input.select();
+  }
+});
 </script>
 </body>
 </html>
