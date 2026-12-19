@@ -82,21 +82,47 @@ class PanelAuthTest(unittest.IsolatedAsyncioTestCase):
         after = await self.client.get("/api/stats", headers=REMOTE)
         self.assertEqual(after.status, 401)
 
-    async def test_loopback_bypasses_login(self):
+    async def test_loopback_also_requires_login_when_token_set(self):
+        page = await self.client.get("/")
+        html = await page.text()
+        self.assertEqual(page.status, 200)
+        self.assertIn('id="loginToken"', html)
+        self.assertNotIn("一键更新并重启", html)
+
+        stats = await self.client.get("/api/stats")
+        data = await stats.json()
+        self.assertEqual(stats.status, 401)
+        self.assertTrue(data["auth_required"])
+
+        health = await self.client.get("/healthz")
+        self.assertEqual(health.status, 200)
+        self.assertTrue((await health.json())["ok"])
+
+        status = await self.client.get("/api/auth/status")
+        info = await status.json()
+        self.assertTrue(info["configured"])
+        self.assertTrue(info["requires_login"])
+        self.assertFalse(info["authenticated"])
+        self.assertFalse(info["local_bypass"])
+
+        login = await self.client.post("/api/auth/login", json={"token": TOKEN})
+        self.assertEqual(login.status, 200)
         page = await self.client.get("/")
         html = await page.text()
         self.assertEqual(page.status, 200)
         self.assertIn("一键更新并重启", html)
-        self.assertNotIn('id="loginToken"', html)
 
-        stats = await self.client.get("/api/stats")
-        self.assertEqual(stats.status, 200)
+    async def test_loopback_without_session_cannot_admin(self):
+        denied = await self.client.post("/api/update/apply", json={})
+        self.assertEqual(denied.status, 401)
 
-        status = await self.client.get("/api/auth/status")
-        data = await status.json()
-        self.assertTrue(data["configured"])
-        self.assertTrue(data["local_bypass"])
-        self.assertTrue(data["authenticated"])
+        login = await self.client.post("/api/auth/login", json={"token": TOKEN})
+        self.assertEqual(login.status, 200)
+        fake = {"ok": True, "from": "0.9.13", "to": "0.9.14",
+                "detail": "已更新 1 个代码文件", "mode": "local"}
+        with mock.patch("core.updater.apply_update", return_value=fake):
+            applied = await self.client.post("/api/update/apply", json={})
+        self.assertEqual(applied.status, 200)
 
     async def test_remote_without_configured_token_cannot_admin(self):
         with mock.patch.dict(api_config.config, {"panel_token": ""}):
@@ -118,7 +144,9 @@ class PanelAuthTest(unittest.IsolatedAsyncioTestCase):
             return_value={"panel_token": TOKEN, "primary_api_key": "secret-key",
                           "panel_port": 32123},
         ):
-            response = await self.client.get("/api/config")
+            response = await self.client.get(
+                "/api/config", headers={"X-NHY-Token": TOKEN}
+            )
             data = await response.json()
         self.assertEqual(response.status, 200)
         self.assertNotIn("panel_token", data)

@@ -2217,7 +2217,7 @@ LOGIN_HTML = r"""<!DOCTYPE html>
       <button id="loginBtn" type="submit">登录</button>
       <div class="login-error" id="loginError"></div>
     </form>
-    <div class="login-foot">口令来源：环境变量 NHY_PANEL_TOKEN 或 config/api_config.json 的 panel_token。首次配置后需重启面板。</div>
+    <div class="login-foot">口令来源：环境变量 NHY_PANEL_TOKEN 或 config/api_config.json 的 panel_token。修改环境变量后需重建容器生效；/healthz 探活免登录。</div>
   </main>
 <script>
 const form = document.getElementById('loginForm');

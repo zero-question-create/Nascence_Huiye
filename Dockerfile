@@ -50,7 +50,7 @@ EXPOSE 32123 6700 6701
 
 # 容器健康检查（探测控制面板接口状态）
 HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
-    CMD curl -f http://127.0.0.1:32123/api/stats || exit 1
+    CMD curl -fsS http://127.0.0.1:32123/healthz || exit 1
 
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
 

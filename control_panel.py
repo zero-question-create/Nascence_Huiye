@@ -106,7 +106,7 @@ def _running_web_panel_url() -> str:
     for host in ("127.0.0.1", "localhost"):
         url = f"http://{host}:{port}"
         try:
-            with urllib.request.urlopen(url + "/api/stats", timeout=2.0) as response:
+            with urllib.request.urlopen(url + "/healthz", timeout=2.0) as response:
                 if 200 <= int(getattr(response, "status", 0)) < 500:
                     return url
         except Exception:

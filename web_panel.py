@@ -204,6 +204,11 @@ async def handle_index(request):
                         content_type="text/html", charset="utf-8")
 
 
+async def handle_healthz(request):
+    """容器/守护探活接口：不触发核心初始化，也不受登录口令影响。"""
+    return web.json_response({"ok": True, "service": "nhy-panel"})
+
+
 async def handle_favicon(request):
     """NHY 图标：浏览器标签页与服务图标。"""
     path = PROJECT_DIR / "assets" / "logo.ico"
@@ -676,6 +681,12 @@ def _panel_token() -> str:
         return ""
 
 
+def _auth_mode_log() -> str:
+    if _panel_token():
+        return "已启用 panel_token 登录保护（浏览器访问需先输入管理口令）"
+    return "未配置 panel_token（远程只读，安装/更新/重启等管理操作被拒绝）"
+
+
 def _request_token(request) -> str:
     return str(
         request.headers.get("X-NHY-Token")
@@ -738,17 +749,21 @@ def _request_authenticated(request, expected: str = None) -> bool:
 
 @web.middleware
 async def _panel_auth_middleware(request, handler):
-    """配置 panel_token 后，远程访问必须先登录；本机回环与健康检查直接放行。"""
+    """配置 panel_token 后，所有浏览器/API 访问都必须先登录。
+
+    不再按来源 IP 豁免：反向代理与面板同机时 peer 也是 127.0.0.1，
+    豁免回环会让公网访问直接绕过登录。仅 /healthz 等探活/登录接口放行。
+    """
     expected = _panel_token()
     if not expected:
         return await handler(request)
     path = request.path
     if path in (
-        "/favicon.ico", "/login", "/api/auth/login",
+        "/healthz", "/favicon.ico", "/login", "/api/auth/login",
         "/api/auth/status", "/api/auth/logout",
     ):
         return await handler(request)
-    if _is_loopback(request) or _request_authenticated(request, expected):
+    if _request_authenticated(request, expected):
         return await handler(request)
     if path in ("/", "/index.html"):
         return web.Response(
@@ -767,7 +782,7 @@ async def _panel_auth_middleware(request, handler):
 
 async def handle_login_page(request):
     expected = _panel_token()
-    if not expected or _is_loopback(request) or _request_authenticated(request, expected):
+    if not expected or _request_authenticated(request, expected):
         raise web.HTTPFound("/")
     return web.Response(
         text=LOGIN_HTML.replace("{{BOT_NAME}}", BOT_NAME),
@@ -821,13 +836,13 @@ async def handle_auth_status(request):
             "requires_login": False,
             "local_bypass": local,
         })
-    authenticated = local or _request_authenticated(request, expected)
+    authenticated = _request_authenticated(request, expected)
     return web.json_response({
         "ok": True,
         "configured": True,
         "authenticated": bool(authenticated),
-        "requires_login": not local,
-        "local_bypass": local,
+        "requires_login": not authenticated,
+        "local_bypass": False,
     })
 
 
@@ -857,8 +872,8 @@ def _community_guard(request):
     expected = str(config.get("panel_token") or "").strip()
     if expected:
         # 已登录的浏览器会话、X-NHY-Token / ?token= 都算通过；
-        # 本机回环仍免登录。
-        if not _is_loopback(request) and not _request_authenticated(request, expected):
+        # 配置口令后本机访问同样需要登录，避免反代回环绕过。
+        if not _request_authenticated(request, expected):
             return web.json_response(
                 {"ok": False, "error": "需要登录（管理口令不正确或会话已过期）"},
                 status=403,
@@ -1284,6 +1299,7 @@ async def handle_ws(request):
 def _build_app():
     app = web.Application(middlewares=[_panel_auth_middleware])
     app.router.add_get("/", handle_index)
+    app.router.add_get("/healthz", handle_healthz)
     app.router.add_get("/favicon.ico", handle_favicon)
     app.router.add_get("/login", handle_login_page)
     app.router.add_post("/api/auth/login", handle_auth_login)
@@ -1335,7 +1351,7 @@ def _existing_panel_ready(host: str, port: int) -> bool:
     """已有面板进程时，确认它真的在提供 HTTP 服务。"""
     import urllib.request
 
-    url = _panel_url(host, port) + "/api/stats"
+    url = _panel_url(host, port) + "/healthz"
     try:
         with urllib.request.urlopen(url, timeout=2.0) as response:
             return 200 <= int(getattr(response, "status", 0)) < 500
@@ -1488,6 +1504,7 @@ class EmbeddedPanelServer:
         logging.getLogger("WebPanel").info(
             "嵌入式控制面板已启动：%s（与终端共享认知循环）", self.url
         )
+        logging.getLogger("WebPanel").info("控制面板认证：%s", _auth_mode_log())
         self.ready.set()
         scanner_task = asyncio.create_task(_auto_refresh_loop(self.stop_event))
 
@@ -1647,6 +1664,7 @@ def run(host=None, port=None, open_browser=False):
         HUB.bind_loop(asyncio.get_running_loop())
         url = f"http://{host}:{port}"
         logger.info(f"Web 控制面板已启动：{url}")
+        logger.info("控制面板认证：%s", _auth_mode_log())
         if open_browser:
             try:
                 webbrowser.open(url)
