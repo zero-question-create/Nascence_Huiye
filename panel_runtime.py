@@ -1093,12 +1093,17 @@ class Runtime:
         if not content:
             raise ValueError("注入内容为空")
         from core.memory_engine import create_memory
-        from core.cognition import inject_keywords, inject_user_input, extract_keywords_jieba
+        from core.cognition import (
+            inject_keywords, inject_user_input, inject_chat_message,
+            extract_keywords_jieba,
+        )
         from utils.persistence import save_all_data
 
         memory_id = create_memory(content)
         try:
-            # 让全局认知循环下一轮能检索到这条管理员注入的记忆。
+            # 先放一次性 pinned 上下文，再写当前输入与关键词信箱并唤醒：
+            # 下一轮一定能在提示词里看到这条注入，不依赖关键词检索是否碰巧命中。
+            inject_chat_message([content], real_ts=time.time())
             inject_user_input(content)
             keywords = extract_keywords_jieba(content)
             if keywords:

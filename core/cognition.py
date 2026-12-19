@@ -730,17 +730,20 @@ def generate_response(user_input: str, current_speaker: str = None,
     # 同步路径也要把本轮输入交给后台认知循环。
     # 此前 CLI 只在这里算完一轮，概念层与关键词信箱完全收不到，
     # 后台循环因此“看不见”CLI 里发生过的对话。
-    try:
-        inject_user_input(user_input)
-        inject_time_intent(time_intent)
-        merged_keywords = list(keywords)
-        for kw in extract_keywords_jieba(user_input):
-            if kw not in merged_keywords:
-                merged_keywords.append(kw)
-        if merged_keywords:
-            inject_keywords(merged_keywords, "generate_response")
-    except Exception as e:
-        append_log(f"[CLI] 关键词注入失败: {e}")
+    # 伪造思考/内部推演不走这里：由维护入口在回复与历史落盘后
+    # 单独投递一次，避免额外触发一轮不受控的认知/发言。
+    if not internal:
+        try:
+            inject_user_input(user_input)
+            inject_time_intent(time_intent)
+            merged_keywords = list(keywords)
+            for kw in extract_keywords_jieba(user_input):
+                if kw not in merged_keywords:
+                    merged_keywords.append(kw)
+            if merged_keywords:
+                inject_keywords(merged_keywords, "generate_response")
+        except Exception as e:
+            append_log(f"[CLI] 关键词注入失败: {e}")
 
     # 阶段B：概念定向检索（换说法也能召回同一件事）
     concept_memories = []

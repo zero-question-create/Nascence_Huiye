@@ -18,6 +18,7 @@
 
 import datetime
 import re
+import time
 from typing import Optional
 
 from config.constants import BOT_NAME
@@ -161,16 +162,29 @@ class BehaviorEngine:
         include_reasoning=True 时额外返回 "reasoning"（语言层的思考过程），
         由插件设置决定是否交给动作模型。
         """
+        input_text = str(user_input or "").strip()
+        pinned = list(pinned or [])
+        pinned_ts = None
+        if pinned_timestamps is not None:
+            pinned_ts = list(pinned_timestamps)
+            pinned_ts.extend([None] * max(0, len(pinned) - len(pinned_ts)))
+        if input_text:
+            # 同步回复/伪造思考的当前输入必须进入提示词；
+            # 它只作为一次性上下文，不写记忆、不当作她自己的发言。
+            from utils.time_phrases import get_relative_time_phrase
+            now_real = time.time()
+            pinned.append(
+                f"[{get_relative_time_phrase(now_real)}] {input_text}"
+            )
+            if pinned_ts is not None:
+                pinned_ts.append(now_real)
         if not memories and not pinned:
             return {"say": False, "text": ""}
 
         keywords = list(keywords or [])
-        if user_input:
-            keywords.append(user_input)
-
         memories = _prepare_memories(
             memories, keywords=keywords, pinned=pinned,
-            timestamps=timestamps, pinned_timestamps=pinned_timestamps,
+            timestamps=timestamps, pinned_timestamps=pinned_ts,
         )
 
         points = "\n".join([f"- {m}" for m in memories])
