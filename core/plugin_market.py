@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -45,6 +46,10 @@ CACHE_FILE = PROJECT_DIR / "data" / "test" / "plugin_catalog.json"
 README_CACHE_DIR = PROJECT_DIR / "data" / "test" / "plugin_readmes"
 DEFAULT_TOPIC = "nhy-plugin"
 USER_AGENT = "Nascence-Huiye-Plugin-Market/1.0"
+RELEASE_CACHE_TTL = 6 * 3600.0      # Release 校验信息缓存 6 小时，避免每次扫描耗尽 API 配额
+RELEASE_NEGATIVE_TTL = 600.0        # 尚无发布包的检查结果缓存 10 分钟
+_CORE_RATE_LOCK = threading.Lock()
+_CORE_BLOCKED_UNTIL = 0.0           # GitHub 核心 API 配额耗尽后的冷却截止时间
 
 
 class MarketError(RuntimeError):
@@ -71,12 +76,67 @@ def _github_headers() -> dict:
     return headers
 
 
+def _is_core_api(url: str) -> bool:
+    return "api.github.com/" in url and "/search/" not in url
+
+
+def _header_int(headers, name: str, default: int = -1) -> int:
+    try:
+        return int(str(headers.get(name) or "").strip())
+    except (TypeError, ValueError, AttributeError):
+        return default
+
+
+def _core_blocked_until() -> float:
+    with _CORE_RATE_LOCK:
+        return _CORE_BLOCKED_UNTIL
+
+
+def _block_core_api(headers=None, fallback: float = 600.0) -> None:
+    now = time.time()
+    reset = 0.0
+    try:
+        reset = float(str(headers.get("X-RateLimit-Reset") or "0"))
+    except (TypeError, ValueError, AttributeError):
+        reset = 0.0
+    until = reset if reset > now else now + fallback
+    with _CORE_RATE_LOCK:
+        global _CORE_BLOCKED_UNTIL
+        _CORE_BLOCKED_UNTIL = max(_CORE_BLOCKED_UNTIL, until)
+
+
+def _note_rate_headers(headers) -> None:
+    if _header_int(headers, "X-RateLimit-Remaining", 1) == 0:
+        _block_core_api(headers)
+
+
 def _request_json(url: str, timeout: float = 20.0) -> dict:
+    is_core = _is_core_api(url)
+    if is_core and time.time() < _core_blocked_until():
+        raise MarketError("GitHub API 核心配额暂时用尽，将复用缓存并在配额恢复后重试")
     request = urllib.request.Request(url, headers=_github_headers())
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
+            if is_core:
+                _note_rate_headers(response.headers)
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        headers = getattr(exc, "headers", None)
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:500]
+        except Exception:
+            pass
+        rate_limited = (
+            _header_int(headers, "X-RateLimit-Remaining", 1) == 0
+            or "rate limit" in body.lower()
+            or exc.code == 429
+        )
+        if is_core and rate_limited and exc.code in (403, 429):
+            _block_core_api(headers)
+            raise MarketError(
+                "GitHub API 限流；将复用缓存并在配额恢复后重试（可配置 community_github_token 提高额度）"
+            ) from exc
         if exc.code == 403:
             raise MarketError("GitHub API 限流；请在控制面板配置 community_github_token") from exc
         raise MarketError(f"GitHub 请求失败：HTTP {exc.code}") from exc
@@ -84,37 +144,86 @@ def _request_json(url: str, timeout: float = 20.0) -> dict:
         raise MarketError(f"GitHub 请求失败：{exc}") from exc
 
 
-def _raw_request_sources(url: str) -> list:
-    """raw.githubusercontent 直连在部分网络会挂起，改由 API/镜像并行兜底。"""
+def _raw_mirror_sources(url: str) -> list:
+    """raw 读取优先走镜像/直连，避免消耗 GitHub 核心 API 配额。"""
+    return [
+        (f"https://gh-proxy.com/{url}", None),
+        (f"https://ghproxy.net/{url}", None),
+        (url, None),
+    ]
+
+
+def _raw_api_source(url: str):
+    """镜像全部失败时的最后兜底：GitHub contents API。"""
     if not url.startswith("https://raw.githubusercontent.com/"):
-        return [(url, None)]
-    sources = []
+        return None
     tail = url[len("https://raw.githubusercontent.com/"):]
     parts = tail.split("/", 3)
-    if len(parts) == 4:
-        owner, repo, branch, path = parts
-        api_headers = _github_headers()
-        api_headers["Accept"] = "application/vnd.github.raw"
-        api_url = (
-            f"https://api.github.com/repos/{owner}/{repo}/contents/"
-            f"{urllib.parse.quote(path, safe='/')}"
-            f"?ref={urllib.parse.quote(branch, safe='')}"
-        )
-        sources.append((api_url, api_headers))
-    sources.append((f"https://gh-proxy.com/{url}", None))
-    sources.append((f"https://ghproxy.net/{url}", None))
-    sources.append((url, None))
+    if len(parts) != 4:
+        return None
+    owner, repo, branch, path = parts
+    headers = _github_headers()
+    headers["Accept"] = "application/vnd.github.raw"
+    api_url = (
+        f"https://api.github.com/repos/{owner}/{repo}/contents/"
+        f"{urllib.parse.quote(path, safe='/')}"
+        f"?ref={urllib.parse.quote(branch, safe='')}"
+    )
+    return (api_url, headers)
+
+
+def _raw_request_sources(url: str) -> list:
+    if not url.startswith("https://raw.githubusercontent.com/"):
+        return [(url, None)]
+    sources = _raw_mirror_sources(url)
+    api_source = _raw_api_source(url)
+    if api_source:
+        sources.append(api_source)
     return sources
 
 
 def _request_text(url: str, timeout: float = 20.0) -> str:
+    total = max(1.0, float(timeout or 20.0))
+    validator = lambda data: data.decode("utf-8", errors="replace") or None
     if url.startswith("https://raw.githubusercontent.com/"):
+        mirror_timeout = min(total, 4.5)
+        mirror_deadline = min(total, 6.0)
         try:
             value, _source = fetch_first(
-                _raw_request_sources(url),
-                timeout=min(float(timeout), 4.5),
-                deadline=min(float(timeout), 6.0),
-                validate=lambda data: data.decode("utf-8", errors="replace") or None,
+                _raw_mirror_sources(url),
+                timeout=mirror_timeout,
+                deadline=mirror_deadline,
+                validate=validator,
+                user_agent=USER_AGENT,
+            )
+            return str(value)
+        except FetchError as mirror_error:
+            api_source = _raw_api_source(url)
+            if not api_source:
+                raise MarketError(f"GitHub 请求失败：{mirror_error}") from mirror_error
+            try:
+                value, _source = fetch_first(
+                    [api_source],
+                    timeout=min(total, 4.5),
+                    deadline=min(total, 5.0),
+                    validate=validator,
+                    user_agent=USER_AGENT,
+                )
+                return str(value)
+            except FetchError as api_error:
+                raise MarketError(f"GitHub 请求失败：{api_error}") from api_error
+    if url.startswith("https://github.com/"):
+        sources = [
+            (f"https://gh-proxy.com/{url}", None),
+            (f"https://ghproxy.net/{url}", None),
+            (url, None),
+        ]
+        try:
+            value, _source = fetch_first(
+                sources,
+                timeout=min(total, 4.5),
+                deadline=min(total, 6.0),
+                validate=validator,
                 user_agent=USER_AGENT,
             )
             return str(value)
@@ -139,14 +248,55 @@ def _repo_expected_id(repo: dict) -> str:
     return ""
 
 
-def _release_info(repo: dict) -> dict:
+def _release_from_cache(previous: dict) -> dict:
+    return {
+        "tag": str(previous.get("release_tag") or ""),
+        "published_at": str(previous.get("release_at") or ""),
+        "download_url": str(previous.get("download_url") or ""),
+        "asset_name": str(previous.get("asset_name") or ""),
+        "sha256": str(previous.get("sha256") or "").lower(),
+        "sums_asset": str(previous.get("sums_asset") or ""),
+        "checked_at": float(previous.get("release_checked_at") or 0),
+    }
+
+
+def _release_info(repo: dict, previous: dict = None,
+                  manifest_version: str = "") -> dict:
+    """查询最新 Release 校验信息；失败时复用旧缓存，绝不把已验证条目清空。"""
     full_name = str(repo.get("full_name") or "").strip()
     if not full_name:
         return {}
+    now = time.time()
+    prev = None
+    if isinstance(previous, dict):
+        prev_name = str(previous.get("full_name") or "").strip()
+        if prev_name.lower() == full_name.lower():
+            prev = previous
+    prev_version = str(prev.get("version") or "") if prev else ""
+    same_version = bool(prev) and (
+        not manifest_version or prev_version == str(manifest_version)
+    )
+    prev_checked = 0.0
+    if prev:
+        try:
+            prev_checked = float(prev.get("release_checked_at") or 0)
+        except (TypeError, ValueError):
+            prev_checked = 0.0
+    prev_has_release = bool(prev and prev.get("download_url") and prev.get("sha256"))
+    if prev and same_version and prev_checked:
+        ttl = RELEASE_CACHE_TTL if prev_has_release else RELEASE_NEGATIVE_TTL
+        if now - prev_checked < ttl:
+            return _release_from_cache(prev)
     try:
-        release = _request_json(f"https://api.github.com/repos/{full_name}/releases/latest")
-    except MarketError:
-        return {}
+        release = _request_json(
+            f"https://api.github.com/repos/{full_name}/releases/latest"
+        )
+    except MarketError as exc:
+        if prev and same_version and (prev_has_release or prev_checked):
+            cached = _release_from_cache(prev)
+            cached["error"] = str(exc)
+            return cached
+        return {"error": str(exc), "checked_at": 0}
     assets = release.get("assets") or []
     zip_asset = next(
         (item for item in assets if str(item.get("name") or "").lower().endswith(".zip")),
@@ -161,19 +311,22 @@ def _release_info(repo: dict) -> dict:
         raw_digest = str(zip_asset.get("digest") or "")
         if raw_digest.startswith("sha256:"):
             digest = raw_digest.split(":", 1)[1].strip().lower()
-    sums_text = ""
-    if sums_asset:
+    if zip_asset and not digest and sums_asset:
+        # 只有 API 未提供 digest 时才下载 SHA256SUMS，避免额外 GitHub 直连超时。
         try:
-            sums_text = _request_text(str(sums_asset.get("browser_download_url") or ""))
+            sums_text = _request_text(
+                str(sums_asset.get("browser_download_url") or ""),
+                timeout=6.0,
+            )
         except Exception:
             sums_text = ""
-    if zip_asset and not digest and sums_text:
-        name = str(zip_asset.get("name") or "")
-        for line in sums_text.splitlines():
-            parts = line.strip().split()
-            if len(parts) >= 2 and parts[-1].lstrip("*") == name:
-                digest = parts[0].lower()
-                break
+        if sums_text:
+            name = str(zip_asset.get("name") or "")
+            for line in sums_text.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[-1].lstrip("*") == name:
+                    digest = parts[0].lower()
+                    break
     return {
         "tag": str(release.get("tag_name") or ""),
         "published_at": release.get("published_at") or "",
@@ -181,10 +334,11 @@ def _release_info(repo: dict) -> dict:
         "asset_name": str(zip_asset.get("name") or "") if zip_asset else "",
         "sha256": digest,
         "sums_asset": str(sums_asset.get("browser_download_url") or "") if sums_asset else "",
+        "checked_at": now,
     }
 
 
-def _candidate_from_repo(repo: dict) -> Optional[dict]:
+def _candidate_from_repo(repo: dict, previous: dict = None) -> Optional[dict]:
     full_name = str(repo.get("full_name") or "").strip()
     if not full_name:
         return None
@@ -202,7 +356,11 @@ def _candidate_from_repo(repo: dict) -> Optional[dict]:
         readme = _request_text(_raw_url(repo, manifest.get("readme") or "README.md"))
     except Exception:
         readme = ""
-    release = _release_info(repo)
+    release = _release_info(
+        repo,
+        previous=previous,
+        manifest_version=str(manifest.get("version") or ""),
+    )
     return {
         "id": manifest["id"],
         "name": manifest["name"],
@@ -223,13 +381,16 @@ def _candidate_from_repo(repo: dict) -> Optional[dict]:
         "sha256": release.get("sha256") or "",
         "release_tag": release.get("tag") or "",
         "release_at": release.get("published_at") or "",
+        "release_checked_at": float(release.get("checked_at") or 0),
+        "release_error": release.get("error") or "",
         "stars": int(repo.get("stargazers_count") or 0),
         "verified": bool(release.get("download_url") and release.get("sha256")),
         "source": "github",
     }
 
 
-def search_github(topic: str = "", user: str = "", limit: int = 100) -> list[dict]:
+def search_github(topic: str = "", user: str = "", limit: int = 100,
+                  previous: list = None) -> list[dict]:
     topic = str(topic or _cfg("community_topic", DEFAULT_TOPIC) or DEFAULT_TOPIC).strip()
     user = str(user or _cfg("community_github_user", "") or "").strip()
     query = f"topic:{topic} fork:false archived:false"
@@ -248,9 +409,23 @@ def search_github(topic: str = "", user: str = "", limit: int = 100) -> list[dic
     items = data.get("items") if isinstance(data, dict) else None
     if not isinstance(items, list):
         return []
+    previous_by_name = {}
+    previous_by_repo = {}
+    for entry in previous or []:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("full_name") or "").strip().lower()
+        if name:
+            previous_by_name[name] = entry
+        repo_url = str(entry.get("repo") or "").strip().rstrip("/").lower()
+        if repo_url:
+            previous_by_repo[repo_url] = entry
     result = []
     for repo in items:
-        candidate = _candidate_from_repo(repo)
+        full_name = str(repo.get("full_name") or "").strip().lower()
+        repo_url = str(repo.get("html_url") or "").strip().rstrip("/").lower()
+        previous_entry = previous_by_name.get(full_name) or previous_by_repo.get(repo_url)
+        candidate = _candidate_from_repo(repo, previous=previous_entry)
         if candidate:
             result.append(candidate)
     result.sort(key=lambda item: (-int(item.get("stars") or 0), item.get("name") or ""))
@@ -292,10 +467,20 @@ def get_catalog(force: bool = False) -> dict:
             "stale": not cache_fresh,
         }
     try:
-        plugins = search_github()
+        plugins = search_github(previous=cache.get("plugins") or [])
         if plugins:
             _save_cache(plugins)
-            return {"plugins": plugins, "fetched_at": time.time(), "stale": False}
+            result = {"plugins": plugins, "fetched_at": time.time(), "stale": False}
+            release_errors = [
+                str(item.get("release_error") or "")
+                for item in plugins if item.get("release_error")
+            ]
+            if release_errors:
+                result["warning"] = release_errors[0]
+                if len(release_errors) == len(plugins):
+                    result["stale"] = True
+                    result["error"] = release_errors[0]
+            return result
         return {"plugins": cache.get("plugins") or [], "fetched_at": cache.get("fetched_at"), "stale": True}
     except Exception as exc:
         return {
@@ -335,14 +520,36 @@ def read_readme(plugin_id: str) -> str:
         return cached.read_text(encoding="utf-8") if cached.is_file() else ""
 
 
+def _download_sources(url: str) -> list:
+    if url.startswith("https://github.com/"):
+        return [
+            f"https://gh-proxy.com/{url}",
+            f"https://ghproxy.net/{url}",
+            url,
+        ]
+    return [url]
+
+
 def _download(url: str, target: Path, timeout: float = 60.0) -> None:
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=timeout) as response, target.open("wb") as handle:
-        while True:
-            block = response.read(1024 * 1024)
-            if not block:
-                break
-            handle.write(block)
+    last_error = None
+    for candidate in _download_sources(url):
+        request = urllib.request.Request(candidate, headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(request, timeout=min(float(timeout), 30.0)) as response:
+                with target.open("wb") as handle:
+                    while True:
+                        block = response.read(1024 * 1024)
+                        if not block:
+                            break
+                        handle.write(block)
+            if target.is_file() and target.stat().st_size > 0:
+                return
+            last_error = OSError("下载结果为空")
+        except Exception as exc:
+            last_error = exc
+    if last_error is not None:
+        raise last_error
+    raise OSError("没有可用的下载地址")
 
 
 def install_plugin(plugin_id: str, force: bool = False) -> dict:
