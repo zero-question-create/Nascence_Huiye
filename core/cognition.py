@@ -293,7 +293,6 @@ def inject_chat_message(texts, real_ts: float = None):
         return
     with _pending_chat_lock:
         _pending_chat_messages.extend(items)
-    _mark_external_input()
     _wake_cognitive_loop()
 
 
@@ -330,7 +329,6 @@ KEYWORDS = KeywordMailbox(max_active=12)
 def inject_keywords(keywords: list, source: str = "msg"):
     """把关键词追加进信箱（不立即消费），供下一轮合并使用。"""
     KEYWORDS.add(keywords, source)
-    _mark_external_input()
     _wake_cognitive_loop()
 
 
@@ -366,30 +364,12 @@ def consume_time_intent() -> str:
 # 只存最近一次：整句描述的是"当前这句话"，跨轮沿用会把旧问题当成新问题。
 _pending_user_input: str = ""
 
-# 外部输入版本号：每次收到新消息/关键词/管理员注入递增。
-# 认知循环只在版本号比上次成功发言时更新后才允许发言，避免没有新消息时
-# 跟着自己上一句回复的关键词没完没了地重复说同义句。
-_external_input_lock = threading.Lock()
-_external_input_version = 0
-
-
-def _mark_external_input():
-    global _external_input_version
-    with _external_input_lock:
-        _external_input_version += 1
-
-
-def get_external_input_version() -> int:
-    with _external_input_lock:
-        return _external_input_version
-
 
 def inject_user_input(text: str):
     """由消息处理层调用，记录本轮用户输入的整句原文。"""
     global _pending_user_input
     if text:
         _pending_user_input = str(text).strip()
-        _mark_external_input()
         _wake_cognitive_loop()
 
 
@@ -1522,7 +1502,6 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
         max_replans=1000, max_no_progress=2,
     )
     current_keywords = []
-    last_spoken_input_version = 0
 
     # 唤醒信号：消息/关键词注入线程通过 _wake_cognitive_loop() 立即打断休眠。
     loop = asyncio.get_event_loop()
@@ -1974,12 +1953,6 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
             #              下一轮读到的是带标记的文本，不会被误当成"已经说出口"。
             # ============================
             talk_sent = False
-            # 发言门控：没有新的外部输入（新消息/关键词/管理员注入）时，
-            # 即使语言层想接自己的话，也只保留内心想法，不重复对外发送。
-            input_version = get_external_input_version()
-            if should_speak and thought_text and input_version <= last_spoken_input_version:
-                should_speak = False
-                append_log("[发言门控] 没有新的外部输入，本轮只保留内心想法")
             # target_group / can_send 在 Step 5 前已解析，本轮复用同一结果。
             # say 只表示语言层“想不想说”；真正发送由当前软件插件执行。
             if should_speak and thought_text and target_group and can_send:
@@ -1991,7 +1964,6 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
                     options = {}
 
                 delivered = await round_channel.send_text(target_group, thought_text, **options)
-                last_spoken_input_version = input_version
                 talk_sent = delivered is not False     # 兼容未返回值的旧签名
                 if delivered is False:
                     append_log(f"[认知循环] 消息发送失败，历史标记为未送达: {thought_text[:30]}")
@@ -2010,7 +1982,6 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
                 # 没有“当前软件通道”时，按实际前台决定落点：
                 # QQ 窗口在前台就发 QQ；否则才写进虚拟桌面记事本。
                 delivered = False
-                last_spoken_input_version = input_version
                 try:
                     from plugins import registry
 
