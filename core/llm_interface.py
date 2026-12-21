@@ -4,6 +4,7 @@ import base64
 import hashlib
 import os
 import re
+import shutil
 import threading
 import aiofiles
 import asyncio
@@ -571,6 +572,24 @@ DEFAULT_STICKER_FULL_PROMPT = (
     "不确定就写“不确定”。输出可以较长，不要只给一句概括。"
 )
 
+_MEDIA_FAILURE_PREFIXES = (
+    "[图片识别失败",
+    "[图片文件不存在",
+    "[文件不存在",
+    "[video识别失败",
+    "[video未能解析",
+    "[audio识别失败",
+    "[音频识别失败",
+)
+
+
+def is_media_failure_text(text) -> bool:
+    """判断一段文本是否是多模态解析失败产生的错误/占位文本。"""
+    value = str(text or "").strip()
+    if not value:
+        return False
+    return any(value.startswith(prefix) for prefix in _MEDIA_FAILURE_PREFIXES)
+
 _DESC_CACHE_FILE = "data/test/media_desc_cache.json"
 _DESC_CACHE_VERSION = "v3"
 _desc_cache = OrderedDict()
@@ -773,10 +792,123 @@ async def describe_audio_from_path(audio_path: str, prompt: str = "请描述这�
 async def describe_video_from_path(video_path: str, prompt: str = "请描述这段视频内容") -> str:
     return await _describe_media_from_path(video_path, "video", prompt)
 
+
+def _media_ffmpeg_exe() -> str:
+    env = os.environ.get("NHY_FFMPEG", "").strip()
+    if env and os.path.isfile(env):
+        return env
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        from imageio_ffmpeg import get_ffmpeg_exe
+
+        path = get_ffmpeg_exe()
+        if path and os.path.isfile(path):
+            return path
+    except Exception:
+        pass
+    return ""
+
+
+def _probe_video_duration(video_path: str) -> float:
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=nk=1:nw=1", video_path],
+            capture_output=True, text=True, timeout=15,
+        )
+        return float(result.stdout.strip() or 0)
+    except Exception:
+        return 0.0
+
+
+def _extract_video_frames(video_path: str, count: int = 4) -> tuple[list[str], str]:
+    """用 ffmpeg 抽取关键帧，返回 (帧路径列表, 临时目录)。
+
+    上游中转站只接受 text/image_url/file，不支持 video_url；视频改走
+    “抽帧 → 图片理解”，既兼容接口又避免整段视频 base64 过大。
+    """
+    ffmpeg = _media_ffmpeg_exe()
+    if not ffmpeg:
+        return [], ""
+    count = max(1, min(int(count or 4), 6))
+    out_dir = tempfile.mkdtemp(prefix="nhy_video_frames_")
+    scale = "scale=640:640:force_original_aspect_ratio=decrease"
+    frames = []
+    try:
+        duration = _probe_video_duration(video_path)
+        if duration > 0:
+            for index in range(count):
+                timestamp = duration * (index + 0.5) / count
+                target = os.path.join(out_dir, f"frame_{index:02d}.jpg")
+                subprocess.run(
+                    [ffmpeg, "-hide_banner", "-loglevel", "error",
+                     "-ss", f"{timestamp:.2f}", "-i", video_path,
+                     "-frames:v", "1", "-vf", scale, "-q:v", "5", target],
+                    capture_output=True, timeout=30,
+                )
+                if os.path.isfile(target) and os.path.getsize(target) > 0:
+                    frames.append(target)
+        else:
+            pattern = os.path.join(out_dir, "frame_%02d.jpg")
+            subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", video_path,
+                 "-vf", f"fps=1/2,{scale}", "-frames:v", str(count),
+                 "-q:v", "5", pattern],
+                capture_output=True, timeout=60,
+            )
+            for index in range(1, count + 1):
+                target = os.path.join(out_dir, f"frame_{index:02d}.jpg")
+                if os.path.isfile(target) and os.path.getsize(target) > 0:
+                    frames.append(target)
+        if not frames:
+            target = os.path.join(out_dir, "frame_first.jpg")
+            subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", video_path,
+                 "-frames:v", "1", "-vf", scale, "-q:v", "5", target],
+                capture_output=True, timeout=30,
+            )
+            if os.path.isfile(target) and os.path.getsize(target) > 0:
+                frames.append(target)
+    except Exception:
+        pass
+    return frames, out_dir
+
+
+async def _describe_video_by_frames(video_path: str, prompt: str) -> str:
+    frames, out_dir = _extract_video_frames(video_path)
+    if not frames:
+        return ""
+    try:
+        frame_descs = []
+        for index, frame in enumerate(frames):
+            desc = await describe_image_from_path(
+                frame, prompt=prompt, max_chars=120, timeout=60.0,
+            )
+            if desc and not is_media_failure_text(desc):
+                frame_descs.append(f"第{index + 1}帧：{desc}")
+        if not frame_descs:
+            return ""
+        reply = "\n".join(frame_descs)
+        append_log("=" * 30 + "多模态理解" + "=" * 30)
+        append_log(reply)
+        return reply
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+
 async def _describe_media_from_path(file_path: str, media_type: str, prompt: str) -> str:
-    """通用媒体描述（供音频/视频调用）"""
+    """通用媒体描述（供音频/视频调用）。
+
+    - audio：转 wav 后走 input_audio；
+    - video：先抽帧再走 image_url，绝不发送上游不支持的 video_url。
+    """
     if not os.path.exists(file_path):
         return f"[文件不存在: {file_path}]"
+    if media_type == "video":
+        desc = await _describe_video_by_frames(file_path, prompt)
+        return desc or "[video未能解析]"
     try:
         source_path = file_path
         converted_path = None
@@ -788,21 +920,10 @@ async def _describe_media_from_path(file_path: str, media_type: str, prompt: str
         async with aiofiles.open(source_path, "rb") as f:
             data = await f.read()
             base64_str = base64.b64encode(data).decode('utf-8')
-        if media_type == "audio":
-            content = [
-                {"type": "text", "text": prompt},
-                {"type": "input_audio", "input_audio": {"data": base64_str, "format": "wav"}},
-            ]
-        else:
-            ext = os.path.splitext(file_path)[1].lower()
-            mime_map = {
-                '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.avi': 'video/x-msvideo'
-            }
-            mime_type = mime_map.get(ext, 'video/mp4')
-            content = [
-                {"type": "text", "text": prompt},
-                {"type": "video_url", "video_url": {"url": f"data:{mime_type};base64,{base64_str}"}},
-            ]
+        content = [
+            {"type": "text", "text": prompt},
+            {"type": "input_audio", "input_audio": {"data": base64_str, "format": "wav"}},
+        ]
 
         response = await asyncio.to_thread(
             lambda: client_.chat.completions.create(

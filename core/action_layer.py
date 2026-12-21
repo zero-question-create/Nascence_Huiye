@@ -129,19 +129,25 @@ def _pending_text() -> str:
     return "\n".join(lines)
 
 
-def _system_prompt(has_apps: bool = False, extra_actions: dict = None) -> str:
+def _system_prompt(has_apps: bool = False, extra_actions: dict = None,
+                   allow_media_send: bool = True) -> str:
     extra_actions = extra_actions if isinstance(extra_actions, dict) else {}
+    action_lines = ["- {\"action\":\"none\"}\n"]
+    if allow_media_send:
+        action_lines.extend([
+            "- {\"action\":\"image\",\"id\":\"编号\"} / {\"action\":\"sticker\",\"id\":\"编号\"}\n",
+            "- {\"action\":\"image_next_page\"} / {\"action\":\"sticker_next_page\"}\n",
+        ])
+    action_lines.extend([
+        "- {\"action\":\"save_image\",\"ref\":\"m1\"} / {\"action\":\"save_sticker\",\"ref\":\"m1\"}\n",
+        "- {\"action\":\"read_txt\",\"name\":\"文件名\"}\n",
+        "- {\"action\":\"write_txt\",\"name\":\"文件名\",\"text\":\"一条内容\"}\n",
+        "- {\"action\":\"edit_txt\",\"name\":\"文件名\",\"old_text\":\"原来那条\",\"new_text\":\"改成什么\"}\n",
+        "- {\"action\":\"delete_txt\",\"name\":\"文件名\",\"old_text\":\"要划掉的那条\"}\n",
+    ])
     parts = [
         f"你是{BOT_NAME}的冲动决策层，只决定此刻要不要做一个小动作。\n\n",
-        "可用动作（每次只输出一个 JSON）：\n"
-        "- {\"action\":\"none\"}\n"
-        "- {\"action\":\"image\",\"id\":\"编号\"} / {\"action\":\"sticker\",\"id\":\"编号\"}\n"
-        "- {\"action\":\"image_next_page\"} / {\"action\":\"sticker_next_page\"}\n"
-        "- {\"action\":\"save_image\",\"ref\":\"m1\"} / {\"action\":\"save_sticker\",\"ref\":\"m1\"}\n"
-        "- {\"action\":\"read_txt\",\"name\":\"文件名\"}\n"
-        "- {\"action\":\"write_txt\",\"name\":\"文件名\",\"text\":\"一条内容\"}\n"
-        "- {\"action\":\"edit_txt\",\"name\":\"文件名\",\"old_text\":\"原来那条\",\"new_text\":\"改成什么\"}\n"
-        "- {\"action\":\"delete_txt\",\"name\":\"文件名\",\"old_text\":\"要划掉的那条\"}\n",
+        "可用动作（每次只输出一个 JSON）：\n" + "".join(action_lines),
     ]
     if has_apps:
         parts.append(
@@ -285,7 +291,7 @@ def _apps_text(apps: list) -> str:
 def _user_prompt(thought_text: str, should_speak: bool, said_text: str,
                  keywords: list, context_hint: str,
                  images: list = None, stickers: list = None, apps: list = None,
-                 language_trace: str = "") -> str:
+                 language_trace: str = "", allow_media_send: bool = True) -> str:
     parts = []
     if context_hint:
         parts.append(f"【此刻的情况】{context_hint}")
@@ -321,15 +327,16 @@ def _user_prompt(thought_text: str, should_speak: bool, said_text: str,
         parts.append(_pending_text())
         parts.append("如果想留下上面的某一条，用 save_image / save_sticker 引用它的编号。")
 
-    if images:
-        parts.append(_page_text(ASSETS.IMAGE, images, 0))
-    if stickers:
-        parts.append(_page_text(ASSETS.STICKER, stickers, 0))
+    if allow_media_send:
+        if images:
+            parts.append(_page_text(ASSETS.IMAGE, images, 0))
+        if stickers:
+            parts.append(_page_text(ASSETS.STICKER, stickers, 0))
     if note_enabled():
         notes = ASSETS.list_notes()
         if notes:
             parts.append(_notes_brief(notes))
-    if not images and not stickers and not pending:
+    if allow_media_send and not images and not stickers and not pending:
         # 区分"真的没收藏"与"收藏暂时没有合适的"
         has_any = ASSETS.count(ASSETS.IMAGE) + ASSETS.count(ASSETS.STICKER)
         if has_any:
@@ -339,10 +346,11 @@ def _user_prompt(thought_text: str, should_speak: bool, said_text: str,
 
     # 最近发过什么：只提供信息，不做硬性拦截。
     sent_lines = []
-    for kind in (ASSETS.IMAGE, ASSETS.STICKER):
-        for desc in ASSETS.recent_sent(kind)[:3]:
-            label = "图片" if kind == ASSETS.IMAGE else "表情包"
-            sent_lines.append(f"{label}「{desc}」")
+    if allow_media_send:
+        for kind in (ASSETS.IMAGE, ASSETS.STICKER):
+            for desc in ASSETS.recent_sent(kind)[:3]:
+                label = "图片" if kind == ASSETS.IMAGE else "表情包"
+                sent_lines.append(f"{label}「{desc}」")
     if sent_lines:
         parts.append("【我最近发过的】" + "；".join(sent_lines) + "（刚发过的别再连发，除非此刻确实需要）")
 
@@ -353,12 +361,14 @@ def _user_prompt(thought_text: str, should_speak: bool, said_text: str,
 def decide_action(thought_text: str, should_speak: bool, said_text: str = "",
                   keywords: list = None, context_hint: str = "", profile=None,
                   apps: list = None, language_trace: str = "",
-                  extra_actions: dict = None) -> dict:
+                  extra_actions: dict = None, allow_media_send: bool = True) -> dict:
     """执行一次动作抉择（含翻页子对话）。阻塞式，请在线程池中调用。
 
     profile: 插件配置的动作 LLM（core.llm_profile.LLMProfile）；None 走全局 primary。
     apps: 当前已打开软件的状态与对话列表。
     language_trace: 插件设置要求时，语言层的思考过程（不强制传入）。
+    allow_media_send: 当前是否有可用的图片/表情包发送通道；没有时不展示发送类动作，
+                      但仍保留“收藏本轮收到的媒体”的 save_* 动作。
     提示词只使用“念头、刚说出口的话、记忆关键词、自己的收藏/记事本、软件状态”，
     不包含平台协议细节（群号只在对话 id 里作为界面标识出现）。
     返回 {"action": <动作>, "detail": <执行结果描述>}；
@@ -366,8 +376,8 @@ def decide_action(thought_text: str, should_speak: bool, said_text: str = "",
     """
     max_pages = _max_pages()
     page_size = _page_size()
-    images = ASSETS.ordered_pool(ASSETS.IMAGE, keywords)
-    stickers = ASSETS.ordered_pool(ASSETS.STICKER, keywords)
+    images = ASSETS.ordered_pool(ASSETS.IMAGE, keywords) if allow_media_send else []
+    stickers = ASSETS.ordered_pool(ASSETS.STICKER, keywords) if allow_media_send else []
     pages = {ASSETS.IMAGE: 1, ASSETS.STICKER: 1}
     counts = {ASSETS.IMAGE: len(images), ASSETS.STICKER: len(stickers)}
     pending = ASSETS.list_pending()
@@ -377,10 +387,13 @@ def decide_action(thought_text: str, should_speak: bool, said_text: str = "",
         return {"action": "none", "detail": ""}
 
     messages = [
-        {"role": "system", "content": _system_prompt(bool(apps), extra_actions)},
-        {"role": "user", "content": _user_prompt(thought_text, should_speak, said_text, keywords,
-                                                 context_hint, images=images, stickers=stickers,
-                                                 apps=apps, language_trace=language_trace)},
+        {"role": "system", "content": _system_prompt(
+            bool(apps), extra_actions, allow_media_send=allow_media_send)},
+        {"role": "user", "content": _user_prompt(
+            thought_text, should_speak, said_text, keywords,
+            context_hint, images=images, stickers=stickers,
+            apps=apps, language_trace=language_trace,
+            allow_media_send=allow_media_send)},
     ]
     from .llm_interface import fingerprint_prompt
     fingerprint_prompt("action", messages[0]["content"], profile=profile)
@@ -390,6 +403,12 @@ def decide_action(thought_text: str, should_speak: bool, said_text: str = "",
         data = _parse_action(raw)
         action = str(data.get("action") or "").strip().lower()
         append_log(f"[动作抉择] 第{turn + 1}次询问返回: {raw}")
+
+        if not allow_media_send and action in (
+            "image", "sticker", "image_next_page", "sticker_next_page",
+        ):
+            append_log(f"[动作抉择] 当前没有可用的媒体发送通道，忽略发送类动作: {action}")
+            return {"action": "none", "detail": ""}
 
         if action in ("image_next_page", "sticker_next_page"):
             kind = ASSETS.IMAGE if action.startswith("image") else ASSETS.STICKER
@@ -486,7 +505,13 @@ def _execute(action: str, data: dict, images: list, stickers: list) -> dict:
             kind = ASSETS.STICKER
         else:
             kind = item["kind"]
-        saved = ASSETS.add_asset(kind, item["path"], item["desc"])
+        saved = ASSETS.add_asset(
+            kind,
+            item["path"],
+            item["desc"],
+            full_description=item.get("full_description") or "",
+            media_id=item.get("media_id") or "",
+        )
         if not saved:
             append_log("[动作抉择] 收藏失败")
             return {"action": "none", "detail": ""}

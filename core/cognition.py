@@ -1253,6 +1253,21 @@ async def _run_action_decision(loop, thought_text, should_speak, talk_sent,
         language_trace = reasoning if use_reasoning else ""
     except Exception:
         language_trace = ""
+    # 只有当前通道真的能把媒体发出去（软件已打开且停在可用对话）时，
+    # 才把 image/sticker 发送类动作提供给动作模型；收藏类 save_* 不受影响。
+    allow_media_send = False
+    if channel is not None and not getattr(channel, "local_chat", False):
+        try:
+            target = channel.resolve_target(target_group_id)
+        except Exception:
+            target = None
+        if target:
+            if hasattr(channel, "media_send_func"):
+                allow_media_send = channel.media_send_func is not None
+            else:
+                allow_media_send = callable(getattr(channel, "send_media", None))
+    elif media_send_func is not None and target_group_id:
+        allow_media_send = True
     result = await loop.run_in_executor(
         None, lambda: decide_action(
             thought_text=thought_text,
@@ -1264,6 +1279,7 @@ async def _run_action_decision(loop, thought_text, should_speak, talk_sent,
             apps=action_apps,
             language_trace=language_trace,
             extra_actions=extra_actions,
+            allow_media_send=allow_media_send,
         )
     )
     if not result:
@@ -1272,6 +1288,9 @@ async def _run_action_decision(loop, thought_text, should_speak, talk_sent,
     if not action or action == "none":
         return None
     detail = result.get("detail") or ""
+    if action in ("image", "sticker") and not allow_media_send:
+        append_log("[动作抉择] 没有可用的媒体发送通道，放弃")
+        return None
 
     # 软件正在执行上一个任务时，不再接受新的 app_do。
     # 语言层每轮都会看到旧回执和旧念头；如果只靠提示词约束，

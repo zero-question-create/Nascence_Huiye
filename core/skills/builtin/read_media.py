@@ -24,16 +24,49 @@ def run(data: dict) -> dict:
             "content_lines": lines,
         }
     item = media_store.get(media_id)
-    if not item:
-        return {"ok": False, "detail": f"找不到媒体 {media_id}"}
-    full = str(item.get("full_description") or item.get("caption") or "")
-    ocr = str(item.get("ocr") or "")
-    detail = f"{item.get('kind') or '媒体'} {media_id}\n{full}"
-    if ocr:
-        detail += f"\n\nOCR：\n{ocr}"
-    return {
-        "ok": True,
-        "detail": detail,
-        "media": item,
-        "content_lines": [],
-    }
+    if item:
+        full = str(item.get("full_description") or item.get("caption") or "")
+        ocr = str(item.get("ocr") or "")
+        detail = f"{item.get('kind') or '媒体'} {media_id}\n{full}"
+        if ocr:
+            detail += f"\n\nOCR：\n{ocr}"
+        return {
+            "ok": True,
+            "detail": detail,
+            "media": item,
+            "content_lines": [],
+        }
+
+    # 收藏素材编号（S/I + hash）不在 media_store 中：回退查素材库，
+    # 并通过保存的 media_id 关联回 media_store 的完整描述。
+    try:
+        from core import asset_library
+        asset = asset_library.find_asset(media_id)
+    except Exception:
+        asset = None
+    if asset:
+        linked = None
+        linked_id = str(asset.get("media_id") or "").strip()
+        if linked_id:
+            linked = media_store.get(linked_id)
+        full = str(
+            (linked or {}).get("full_description")
+            or asset.get("full_description")
+            or (linked or {}).get("caption")
+            or asset.get("desc")
+            or ""
+        )
+        kind = asset.get("kind") or "媒体"
+        detail = f"{kind} {media_id}\n{full}"
+        ocr = str((linked or {}).get("ocr") or "")
+        if ocr:
+            detail += f"\n\nOCR：\n{ocr}"
+        return {
+            "ok": True,
+            "detail": detail,
+            "media": linked or asset,
+            "asset": asset,
+            "content_lines": [],
+        }
+
+    return {"ok": False, "detail": f"找不到媒体 {media_id}"}

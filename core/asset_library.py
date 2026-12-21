@@ -20,6 +20,7 @@ import time
 import uuid
 
 from utils.atomic_io import atomic_write_json, atomic_write_text, atomic_append_line
+from utils.monitor import append_log
 
 IMAGE = "image"
 STICKER = "sticker"
@@ -256,25 +257,36 @@ def _convert_to_gif(src_path: str, dst_path: str) -> bool:
         return False
 
 
-def add_asset(kind: str, src_path: str, desc: str, full_description: str = "") -> dict | None:
+def add_asset(kind: str, src_path: str, desc: str, full_description: str = "",
+              media_id: str = "") -> dict | None:
     """把源文件收进素材库；按内容 hash 去重，描述相同但文件不同不再合并。
 
     kind=sticker 时统一转存为 GIF，让 QQ 自动按表情包识别。
+    full_description / media_id 保留完整描述与 media_store 关联，收藏后仍可回看全文。
     """
     if kind not in _KINDS or not desc:
+        append_log(f"[素材库] 收藏失败：缺少类型或描述（kind={kind!r}）")
         return None
     desc = str(desc).strip()
     if not desc:
+        append_log("[素材库] 收藏失败：描述为空")
         return None
     src_path = str(src_path)
     if not os.path.isfile(src_path):
+        append_log(f"[素材库] 收藏失败：源文件不存在 {src_path}")
         return None
     try:
-        if os.path.getsize(src_path) > MAX_FILE_BYTES:
+        file_size = os.path.getsize(src_path)
+        if file_size > MAX_FILE_BYTES:
+            append_log(
+                f"[素材库] 收藏失败：文件 {file_size / 1048576:.2f} MB 超过上限 "
+                f"{MAX_FILE_BYTES / 1048576:.0f} MB"
+            )
             return None
         with open(src_path, "rb") as handle:
             digest = hashlib.sha256(handle.read()).hexdigest()
-    except OSError:
+    except OSError as exc:
+        append_log(f"[素材库] 收藏失败：读取源文件出错 {exc}")
         return None
 
     with _lock:
@@ -312,7 +324,8 @@ def add_asset(kind: str, src_path: str, desc: str, full_description: str = "") -
             filename = f"{uuid.uuid4().hex[:12]}.{ext}"
             try:
                 shutil.copy2(src_path, asset_path(kind, filename))
-            except OSError:
+            except OSError as exc:
+                append_log(f"[素材库] 收藏失败：复制文件出错 {exc}")
                 return None
 
         index[kind][record_id] = {
@@ -321,6 +334,7 @@ def add_asset(kind: str, src_path: str, desc: str, full_description: str = "") -
             "desc": desc,
             "hash": digest,
             "full_description": str(full_description or ""),
+            "media_id": str(media_id or ""),
             "created_at": time.time(),
             "last_sent_at": 0,
             "send_count": 0,
@@ -396,6 +410,20 @@ def ordered_pool(kind: str, keywords: list = None) -> list:
     return entries
 
 
+def _resolve_record(kind: str, record_id: str, record: dict) -> dict:
+    record = record or {}
+    return {
+        "kind": kind,
+        "id": record_id,
+        "desc": str(record.get("desc") or ""),
+        "file": str(record.get("file") or ""),
+        "path": asset_path(kind, str(record.get("file") or "")),
+        "full_description": str(record.get("full_description") or ""),
+        "media_id": str(record.get("media_id") or ""),
+        "last_sent_at": float(record.get("last_sent_at") or 0),
+    }
+
+
 def resolve_token(kind: str, token: str) -> dict | None:
     """把 LLM 给出的记录号（或原样描述）解析回素材条目。"""
     if kind not in _KINDS or not token:
@@ -404,26 +432,29 @@ def resolve_token(kind: str, token: str) -> dict | None:
     with _lock:
         index = _load()
         if token in index[kind]:
-            record = index[kind][token] or {}
-            return {
-                "kind": kind,
-                "id": token,
-                "desc": str(record.get("desc") or ""),
-                "file": str(record.get("file") or ""),
-                "path": asset_path(kind, str(record.get("file") or "")),
-                "last_sent_at": float(record.get("last_sent_at") or 0),
-            }
+            return _resolve_record(kind, token, index[kind][token])
         for record_id, record in index[kind].items():
             record = record or {}
             if str(record.get("desc") or "") == token or _asset_id(kind, str(record.get("desc") or "")) == token:
-                return {
-                    "kind": kind,
-                    "id": record_id,
-                    "desc": str(record.get("desc") or ""),
-                    "file": str(record.get("file") or ""),
-                    "path": asset_path(kind, str(record.get("file") or "")),
-                    "last_sent_at": float(record.get("last_sent_at") or 0),
-                }
+                return _resolve_record(kind, record_id, record)
+    return None
+
+
+def find_asset(token: str) -> dict | None:
+    """按收藏记录号（S/I + hash）或短编号跨类型查找收藏条目；供 read_media 使用。"""
+    token = str(token or "").strip()
+    if not token:
+        return None
+    with _lock:
+        index = _load()
+        for kind in _KINDS:
+            if token in index[kind]:
+                return _resolve_record(kind, token, index[kind][token])
+        for kind in _KINDS:
+            for record_id, record in index[kind].items():
+                record = record or {}
+                if _asset_id(kind, str(record.get("desc") or "")) == token:
+                    return _resolve_record(kind, record_id, record)
     return None
 
 
@@ -501,7 +532,8 @@ def stats() -> dict:
 
 
 # ---------- 收到的媒体暂存 ----------
-def register_pending(kind: str, src_path: str, desc: str, memory_ids: list = None) -> str | None:
+def register_pending(kind: str, src_path: str, desc: str, memory_ids: list = None,
+                     full_description: str = "", media_id: str = "") -> str | None:
     """把本轮收到的媒体暂存一份，返回短引用（如 m1）供动作层决定是否收藏。
 
     原图仍在 NapCat 的 QQ 缓存目录里（由 NapCat 自行管理），这里只留一份副本；
@@ -509,6 +541,7 @@ def register_pending(kind: str, src_path: str, desc: str, memory_ids: list = Non
 
     memory_ids: 该媒体描述对应的记忆 ID（可多条）。收藏时据此把“我收藏了…”
     紧接在图片记忆之后建立因果链接，让收藏这件事在记忆图里贴着原图。
+    full_description / media_id: 完整视觉描述与 media_store 记录号，收藏时一并转存。
     """
     global _pending_seq
     if kind not in _KINDS or not desc or not src_path:
@@ -528,12 +561,15 @@ def register_pending(kind: str, src_path: str, desc: str, memory_ids: list = Non
         dst = os.path.join(STAGING_DIR, f"{ref}_{uuid.uuid4().hex[:8]}.{ext}")
         try:
             shutil.copy2(src_path, dst)
-        except OSError:
+        except OSError as exc:
+            append_log(f"[素材库] 暂存媒体失败：{exc}")
             return None
         _pending[ref] = {
             "kind": kind,
             "path": dst,
             "desc": str(desc).strip(),
+            "full_description": str(full_description or ""),
+            "media_id": str(media_id or ""),
             "ts": time.time(),
             "memory_ids": [str(m) for m in (memory_ids or []) if m],
         }

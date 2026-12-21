@@ -21,6 +21,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from utils.monitor import append_log
+
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 STORE_FILE = PROJECT_DIR / "data" / "test" / "media_store.json"
 MEDIA_DIR = PROJECT_DIR / "data" / "test" / "media"
@@ -75,10 +77,12 @@ def save_media(
     """保存一条媒体记录；文件按 hash 复制到 data/test/media。"""
     source = Path(str(source_path or ""))
     if not source.is_file():
+        append_log(f"[媒体库] 保存失败：源文件不存在 {source}")
         return None
     try:
         digest = _hash_file(source)
-    except OSError:
+    except OSError as exc:
+        append_log(f"[媒体库] 保存失败：读取文件出错 {exc}")
         return None
     media_id = f"m_{digest[:16]}"
     suffix = source.suffix.lower() or ".bin"
@@ -90,7 +94,8 @@ def save_media(
         if not stored.exists():
             try:
                 shutil.copy2(source, stored)
-            except OSError:
+            except OSError as exc:
+                append_log(f"[媒体库] 保存失败：复制文件出错 {exc}")
                 stored = source
         item.update({
             "id": media_id,
