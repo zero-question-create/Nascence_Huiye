@@ -142,6 +142,15 @@ def _get_db():
     return _db_conn
 
 
+def _mirror_unified(concept_id: str):
+    """把事件概念增量镜像到统一检索存储（新表；失败不影响旧概念逻辑）。"""
+    try:
+        from core import retrieval_store as RS
+        RS.mirror_event_concept(concept_id, db_path=DB_FILE)
+    except Exception as e:
+        append_log(f"[概念层] 同步统一检索存储失败: {e}")
+
+
 def _init_concept_faiss():
     """初始化概念 faiss 索引（概念数量少，全量内存索引足够）。"""
     global _concept_faiss, _faiss_to_concept, _concept_to_faiss
@@ -384,6 +393,7 @@ def record_concept(concept_name: str, member_ids: list, timestamp: float = None,
                     _append_event_ids(cid, new_event_ids)
                 append_log(f"[概念层] 归并到「{name}」→ 已有概念（相似度 {score:.3f}，"
                            f"新增 {len(member_ids)} 条/{len(new_event_ids)} 段）")
+                _mirror_unified(cid)
                 return cid
 
         # 新建概念
@@ -407,6 +417,7 @@ def record_concept(concept_name: str, member_ids: list, timestamp: float = None,
         _concept_to_faiss[cid] = idx.ntotal - 1
         _faiss_to_concept.append(cid)
         append_log(f"[概念层] 新建概念「{name}」（{len(member_ids)} 条/{len(new_event_ids)} 段）")
+        _mirror_unified(cid)
         return cid
 
 
@@ -469,6 +480,7 @@ def append_member(concept_id: str, memory_id: str, ts: float = None) -> bool:
             "UPDATE concepts SET member_count = member_count + 1 WHERE id = ?", (concept_id,)
         )
         db.commit()
+    _mirror_unified(concept_id)
     return True
 
 

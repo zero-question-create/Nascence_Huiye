@@ -1029,6 +1029,14 @@ def create_memory(content: str, half_life: float = DEFAULT_HALF_LIFE,
         build_initial_links(mem_id)
         _grow_wordweb(content, mem_id)
 
+    # 统一检索存储：分词概念 + 词网共现 + 与上一条记忆的双向时间边。
+    # 派生索引失败不能影响记忆本身入库。
+    try:
+        from core import retrieval_store as RS
+        RS.index_memory(mem_id, content, creation_time=created)
+    except Exception as e:
+        append_log(f"[检索存储] 记忆 {mem_id[:8]} 建索引失败: {e}")
+
     global _count_mem_created
     _count_mem_created += 1
     return mem_id
@@ -1053,6 +1061,36 @@ def time_decay(delta_t: float, half_life: float) -> float:
     if half_life <= 0:
         return 1.0
     return 2 ** (-delta_t / half_life)
+
+def recall_weight(mem: dict, now: float = None) -> float:
+    """统一的时间可召回权重：decay × freshness。
+
+    所有检索入口（向量、分词概念、时间邻居等）共用同一套生命周期规则：
+    - decay 仍按 last_accessed 与记忆自身 half_life 的艾宾浩斯衰减；
+    - freshness 同样以最近一次访问/强化时间与自身 half_life 计。
+    """
+    if now is None:
+        now = clock.now()
+    half_life = float(mem.get("half_life") or DEFAULT_HALF_LIFE)
+    last_access = float(mem.get("last_accessed") or 0.0)
+    delta = max(0.0, now - last_access)
+    if half_life > 0:
+        decay = min(2 ** (-delta / half_life), 0.95)
+    else:
+        decay = 1.0
+    last_touch = max(
+        float(mem.get("last_accessed") or 0.0),
+        float(mem.get("last_strengthen_time") or 0.0),
+    )
+    if last_touch <= 0:
+        last_touch = float(mem.get("creation_time") or now)
+    time_since_access = max(0.0, now - last_touch)
+    if half_life > 0:
+        freshness = 1.0 / (1.0 + time_since_access / half_life)
+    else:
+        freshness = 1.0
+    return decay * freshness
+
 
 def check_and_handle_expired(mem_id: str) -> bool:
     mem = memories.get(mem_id)
@@ -1094,13 +1132,8 @@ def retrieve_similar(query_text: str, k: int = K_RETRIEVAL) -> list:
             continue
         seen_ids.add(mem_id)
 
-        delta = now - mem["last_accessed"]
-        decay = 2 ** (-delta / mem["half_life"])
-        decay = min(decay, 0.95)
-        # 时间新鲜度：新记忆天然占优，随时间逐渐失去优势
-        time_since_creation = now - mem["creation_time"]
-        freshness = 1.0 / (1.0 + time_since_creation / DEFAULT_HALF_LIFE)
-        effective = score * decay * freshness       # score 是余弦相似度（内积，因为向量已归一化）
+        # 统一时间权重：decay × freshness（与其它检索入口共用）
+        effective = score * recall_weight(mem, now)  # score 是余弦相似度（内积，因为向量已归一化）
 
         if effective < RETRIEVAL_MIN_EFFECTIVE:
             continue
@@ -1377,6 +1410,13 @@ def _purge_expired_memories(expiration_threshold=0.001):
             memories.pop(mem_id, None)
             hot_ids.discard(mem_id)
             _dirty_memory_ids.discard(mem_id)
+
+    # 同步清理统一检索存储中的分词概念、词网与时间边引用
+    try:
+        from core import retrieval_store as RS
+        RS.remove_memories(expired_ids)
+    except Exception as e:
+        append_log(f"[检索存储] 清理过期记忆索引失败: {e}")
 
     from core.memory_writer import WRITER
     WRITER.submit("delete_memories", wait=True, ids=expired_ids)

@@ -624,6 +624,96 @@ def retrieve_by_concept(keywords: list, time_intent: str = "none",
     return timed, names, degraded
 
 
+# 统一检索补充：相似度匹配之后再做分词概念命中与同段相邻记忆，不抢在主检索前。
+TERM_CONCEPT_MIN_HITS = 1
+TERM_TIME_MAX_GAP_SECONDS = 300.0
+TERM_TIME_MAX_SPAN_SECONDS = 900.0
+TERM_TIME_MAX_HOPS = 3
+TERM_TIME_MAX_NEIGHBORS = 8
+
+
+def _unified_post_similarity_supplement(query_text: str, keywords: list,
+                                       seed_ids=None, limit: int = 6) -> list:
+    """相似度检索后的统一存储补充（概念命中 + 同段时间邻居）。
+
+    顺序：先在主路径完成相似度/关键词/BFS 检索，再用新存储做补充：
+      1) 分词概念命中数 >= TERM_CONCEPT_MIN_HITS 的记忆；
+      2) 从主检索种子与概念命中出发，沿 memory_time_edges 找同段记忆
+         （gap_seconds 只做窗口筛选，不参与评分排序）。
+    所有补入的记忆仍走统一 recall_weight 生命周期门槛并更新 access_memory。
+    """
+    try:
+        from core import retrieval_store as RS
+        from core.memory_engine import (
+            memories, _load_memory_from_db, access_memory,
+            recall_weight, RETRIEVAL_MIN_EFFECTIVE,
+        )
+    except Exception:
+        return []
+    try:
+        hits = RS.concept_hits(
+            query_text, keywords, min_hits=TERM_CONCEPT_MIN_HITS,
+            limit=max(12, int(limit) * 3),
+        )
+    except Exception as e:
+        append_log(f"[统一检索] 分词概念命中失败: {e}")
+        hits = []
+
+    now = clock.now()
+    out = []
+    seen_ids = set()
+
+    def _accept(memory_id):
+        if not memory_id or memory_id in seen_ids:
+            return None
+        seen_ids.add(memory_id)
+        mem = memories.get(memory_id) or _load_memory_from_db(memory_id)
+        if not mem or not mem.get("content"):
+            return None
+        if recall_weight(mem, now) < RETRIEVAL_MIN_EFFECTIVE:
+            return None
+        access_memory(memory_id)
+        from utils.time_phrases import get_relative_time_phrase
+        real_ts = clock.to_real_time(mem.get("creation_time", 0))
+        return real_ts, f"[{get_relative_time_phrase(real_ts)}] {mem['content']}"
+
+    hit_ids = []
+    for entry in hits:
+        mid = entry.get("memory_id")
+        if not mid:
+            continue
+        pair = _accept(mid)
+        if pair:
+            hit_ids.append(mid)
+            out.append(pair)
+            if len(out) >= limit:
+                return out
+
+    seeds = []
+    for mid in list(seed_ids or []) + hit_ids:
+        if mid and mid not in seeds:
+            seeds.append(mid)
+    if seeds:
+        try:
+            neighbors = RS.expand_time_neighbors(
+                seeds[:8],
+                max_gap_seconds=TERM_TIME_MAX_GAP_SECONDS,
+                max_span_seconds=TERM_TIME_MAX_SPAN_SECONDS,
+                max_hops=TERM_TIME_MAX_HOPS,
+                max_neighbors=TERM_TIME_MAX_NEIGHBORS,
+            )
+        except Exception as e:
+            append_log(f"[统一检索] 同段时间邻居扩展失败: {e}")
+            neighbors = []
+        for item in neighbors:
+            pair = _accept(item.get("memory_id"))
+            if pair:
+                out.append(pair)
+                if len(out) >= limit:
+                    break
+    return out
+
+
 def mask_brackets(text: str) -> str:
     """
     移除 text 中所有成对括号及其内部内容。
@@ -745,16 +835,7 @@ def generate_response(user_input: str, current_speaker: str = None,
         except Exception as e:
             append_log(f"[CLI] 关键词注入失败: {e}")
 
-    # 阶段B：概念定向检索（换说法也能召回同一件事）
-    concept_memories = []
-    try:
-        concept_memories, _names, _degraded = retrieve_by_concept(
-            keywords, time_intent, query_text=user_input, top_k=2
-        )
-    except Exception as e:
-        append_log(f"[概念路] 同步检索失败，继续向量检索: {e}")
-
-    # 阶段C：语义检索 + 精确关键词检索 + 体力行走式扩散
+    # 阶段B：语义检索 + 精确关键词检索 + 体力行走式扩散（相似度优先）
     seed_ids = []
     faiss_results = []
     if keywords:
@@ -801,6 +882,18 @@ def generate_response(user_input: str, current_speaker: str = None,
         if mem_id not in combined or score > combined[mem_id][0]:
             combined[mem_id] = (score, mem)
 
+    # 阶段C：概念命中后置到相似度匹配之后（事件概念 + 统一存储分词概念/时间邻居）
+    concept_memories = []
+    try:
+        concept_memories, _names, _degraded = retrieve_by_concept(
+            keywords, time_intent, query_text=user_input, top_k=2
+        )
+    except Exception as e:
+        append_log(f"[概念路] 同步检索失败: {e}")
+    unified_pairs = _unified_post_similarity_supplement(
+        user_input, keywords, seed_ids=seed_ids, limit=6
+    )
+
     # 在生成带时间标记的记忆文本处
     from core.virtual_clock import clock
     from utils.time_phrases import get_relative_time_phrase
@@ -811,26 +904,32 @@ def generate_response(user_input: str, current_speaker: str = None,
     timed_memories = []
     timestamps = []
     seen_contents = set()
-    for real_ts, text in concept_memories[:6]:
-        key = _content_key(text)
-        if key in seen_contents:
-            continue
-        seen_contents.add(key)
-        timed_memories.append(text)
-        timestamps.append(real_ts)
 
+    # 1) 相似度匹配结果优先
     sorted_mems = sorted(combined.values(), key=lambda x: x[0], reverse=True)
     for _score, mem in sorted_mems:
         if len(timed_memories) >= 10:
             break
         content = mem["content"]
-        if content in seen_contents:
+        key = _content_key(content)
+        if key in seen_contents:
             continue
-        seen_contents.add(content)
+        seen_contents.add(key)
         virtual_ts = mem.get("creation_time", 0)
         real_ts = clock.to_real_time(virtual_ts)
         phrase = get_relative_time_phrase(real_ts)
         timed_memories.append(f"[{phrase}] {content}")
+        timestamps.append(real_ts)
+
+    # 2) 概念命中与同段时间补充后置
+    for real_ts, text in list(concept_memories[:6]) + list(unified_pairs):
+        if len(timed_memories) >= 10:
+            break
+        key = _content_key(text)
+        if key in seen_contents:
+            continue
+        seen_contents.add(key)
+        timed_memories.append(text)
         timestamps.append(real_ts)
 
     # 阶段D：LLM 拼接回复（传入关键词作为指引）
@@ -1761,27 +1860,41 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
                         del _keyword_continuity[kw]
 
             # ============================
+            # 本轮查询输入与时间意图只消费一次
+            query_text = consume_user_input()
+            time_intent = consume_time_intent()
+
             # ============================
-            # Step 3: 概念定向检索（优先）
+            # Step 3: 向量检索与扩散（相似度匹配优先）
+            # ============================
+            related_pairs = retrieve_and_diffuse(
+                current_keywords, max_memories=10,
+                inhibited_seeds=set(_inhibited_seeds.keys()),
+                inhibited_edges=set(_inhibited_edges.keys())
+            )
+            round_seed_ids = list(_current_round_seeds) if current_keywords else []
+
+            # ============================
+            # Step 3.1: 概念定向检索（后置到相似度匹配之后）
             # 关键词命中概念时，走"概念 → 事件段 → 段内直读"，不做相似度排序。
             # 这批记忆随后作为 pinned 进入提示词，不参与评分也不被关键词过滤丢弃。
             # ============================
             concept_memories, concept_names, concept_degraded = retrieve_by_concept(
-                current_keywords, consume_time_intent(),
-                query_text=consume_user_input(), top_k=2,
+                current_keywords, time_intent, query_text=query_text, top_k=2,
             )
             concept_texts = [text for _, text in concept_memories]
             concept_ts = [ts for ts, _ in concept_memories]
 
             # ============================
-            # Step 3': 向量检索与扩散（概念未命中时为主，命中时保留少量做跨概念联想）
+            # Step 3.2: 统一存储补充（分词概念命中 + 同段时间邻居，后置）
             # ============================
-            related_pairs = retrieve_and_diffuse(
-                current_keywords, max_memories=3 if concept_memories else 10,
-                inhibited_seeds=set(_inhibited_seeds.keys()),
-                inhibited_edges=set(_inhibited_edges.keys())
+            unified_pairs = _unified_post_similarity_supplement(
+                query_text, current_keywords, seed_ids=round_seed_ids, limit=6,
             )
-            if (not related_pairs and not concept_memories
+            unified_texts = [text for _, text in unified_pairs]
+            unified_ts = [ts for ts, _ in unified_pairs]
+
+            if (not related_pairs and not concept_memories and not unified_pairs
                     and not APP_CONTEXT.has_context()
                     and not _has_pending_chat()):
                 append_log("[认知循环] 无相关记忆，跳过本轮")
@@ -1846,6 +1959,8 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
                 + [text for _, text in chat_pairs]
                 # 概念路带回的记忆作为特供：不参与评分、不被关键词过滤丢弃
                 + concept_texts
+                # 统一存储的分词概念/同段邻居补充
+                + unified_texts
             )
             pinned_ts = (
                 [ts for ts, _ in short_pairs]
@@ -1853,6 +1968,7 @@ async def cognitive_loop(send_func=None, target_group_id: str = None, media_send
                 + ([note_ts] if note_ts is not None else [])
                 + [ts for ts, _ in chat_pairs]
                 + concept_ts
+                + unified_ts
             )
 
             # 本地检索/扩散已完成；最后一步“行为思考”始终使用全局语言模型。

@@ -99,6 +99,25 @@ def _handle(conn, kind, payload):
                 f"DELETE FROM links WHERE src IN ({placeholders}) OR tgt IN ({placeholders})",
                 ids + ids,
             )
+            # 统一检索存储的派生索引：表可能尚未迁移，存在才清引用
+            for tbl, col in (
+                ("retrieval_members", "memory_id"),
+                ("retrieval_memory_index", "memory_id"),
+            ):
+                try:
+                    conn.execute(
+                        f"DELETE FROM {tbl} WHERE {col} IN ({placeholders})", ids
+                    )
+                except sqlite3.OperationalError:
+                    pass
+            try:
+                conn.execute(
+                    f"DELETE FROM memory_time_edges WHERE src_memory_id IN ({placeholders}) "
+                    f"OR tgt_memory_id IN ({placeholders})",
+                    ids + ids,
+                )
+            except sqlite3.OperationalError:
+                pass
             conn.commit()
         return {"deleted": len(ids)}
 
