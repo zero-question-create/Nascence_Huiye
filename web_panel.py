@@ -31,6 +31,7 @@ import tempfile
 import threading
 import time
 import webbrowser
+from collections import deque
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -49,92 +50,127 @@ logger = logging.getLogger("WebPanel")
 
 # 事件积压上限：订阅方（浏览器）断线时不能让内存无限增长
 _MAX_EVENT_QUEUE = 500
+_MAX_RECENT_MESSAGES = 50
 
 
 class EventHub:
     """把 EventBus 的事件转成可推送给浏览器的队列。
 
-    事件可能来自任意线程（插件服务线程、认知循环、面板线程），
-    这里统一入队；推送协程从队列取出发给所有已连接的 WebSocket。
+    事件可能来自任意线程（插件服务线程、认知循环、面板线程）。
+    每个 WebSocket 连接拥有独立的有序发送队列，由单一 writer 协程串行
+    写出，避免并发 send_json 导致丢消息；最近消息保留环形缓存，浏览器
+    刷新或断线重连后会自动回放，不再只补发日志。
     """
 
-    def __init__(self):
-        self._subscribers = set()
+    def __init__(self, connect_bus: bool = True):
+        self._subscribers = {}       # ws -> asyncio.Queue
         self._lock = threading.Lock()
         self._loop = None
-        self._pending = []          # 尚无事件循环时先缓存
-        # 订阅 EventBus：核心侧无需知道 Web 面板存在
-        BUS.log_event.connect(
-            lambda cat, line, level: self._publish(
-                {"type": "log", "cat": cat, "line": line, "level": level}
+        self._pending = []           # 尚无事件循环时先缓存的非消息事件
+        self._recent_messages = deque(maxlen=_MAX_RECENT_MESSAGES)
+        self._message_seq = 0
+        self._instance_id = secrets.token_hex(4)
+        if connect_bus:
+            # 订阅 EventBus：核心侧无需知道 Web 面板存在
+            BUS.log_event.connect(
+                lambda cat, line, level: self._publish(
+                    {"type": "log", "cat": cat, "line": line, "level": level}
+                )
             )
-        )
-        BUS.status.connect(lambda text: self._publish({"type": "status", "text": text}))
-        BUS.stage.connect(lambda text, done: self._publish(
-            {"type": "stage", "text": text, "done": bool(done)}))
-        BUS.message.connect(lambda s, c, src: self._publish(
-            {"type": "message", "sender": s, "content": c, "source": src}))
-        BUS.task_error.connect(lambda text: self._publish({"type": "error", "text": text}))
+            BUS.status.connect(lambda text: self._publish({"type": "status", "text": text}))
+            BUS.stage.connect(lambda text, done: self._publish(
+                {"type": "stage", "text": text, "done": bool(done)}))
+            BUS.message.connect(lambda s, c, src: self._publish(
+                {"type": "message", "sender": s, "content": c, "source": src}))
+            BUS.task_error.connect(lambda text: self._publish({"type": "error", "text": text}))
 
     def bind_loop(self, loop):
         """绑定推送用的事件循环（由 Web 服务启动时调用）。"""
         with self._lock:
             self._loop = loop
 
+    @staticmethod
+    def _enqueue_nowait(queue, payload: dict):
+        try:
+            queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            # 浏览器长期卡住时丢弃最旧事件，保证最新消息仍能送达。
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                queue.put_nowait(payload)
+            except asyncio.QueueFull:
+                pass
+
     def _publish(self, payload: dict):
         with self._lock:
             loop = self._loop
-            subs = list(self._subscribers)
+            is_message = payload.get("type") == "message"
+            if is_message:
+                self._message_seq += 1
+                payload = dict(payload)
+                payload["id"] = f"{self._instance_id}-{self._message_seq}"
+                self._recent_messages.append(payload)
             if loop is None:
-                # 循环尚未就绪：先缓存，等绑定后补发（保持有界）
-                self._pending.append(payload)
-                if len(self._pending) > _MAX_EVENT_QUEUE:
-                    del self._pending[:-_MAX_EVENT_QUEUE]
+                if not is_message:
+                    self._pending.append(payload)
+                    if len(self._pending) > _MAX_EVENT_QUEUE:
+                        del self._pending[:-_MAX_EVENT_QUEUE]
                 return
-            pending, self._pending = self._pending, []
-        if pending:
-            for p in pending:
-                self._send(loop, subs, p)
-        self._send(loop, subs, payload)
-
-    @staticmethod
-    def _send(loop, subs, payload):
-        for ws in subs:
-            try:
-                # 从发布方线程调度到事件循环线程发送
-                asyncio.run_coroutine_threadsafe(_safe_send(ws, payload), loop)
-            except Exception:
-                pass
+            queues = list(self._subscribers.values())
+            for queue in queues:
+                try:
+                    loop.call_soon_threadsafe(self._enqueue_nowait, queue, payload)
+                except RuntimeError:
+                    pass
 
     def subscribe(self, ws):
+        """注册连接并把积压事件 + 最近消息按顺序放入它的发送队列。"""
+        loop = asyncio.get_running_loop()
+        queue = asyncio.Queue(maxsize=_MAX_EVENT_QUEUE)
         with self._lock:
-            self._subscribers.add(ws)
-            loop = self._loop
+            # 事件循环可能因面板重启/测试切换；以当前连接所在循环为准。
+            self._loop = loop
             pending, self._pending = self._pending, []
-        # 新连接补发缓存事件，避免浏览器错过订阅前的内容
-        if loop is not None:
-            for p in pending:
-                try:
-                    asyncio.run_coroutine_threadsafe(_safe_send(ws, p), loop)
-                except Exception:
-                    pass
+            recent = list(self._recent_messages)
+            self._subscribers[ws] = queue
+            for payload in pending:
+                self._enqueue_nowait(queue, payload)
+            for payload in recent:
+                self._enqueue_nowait(queue, payload)
+        return queue
 
     def unsubscribe(self, ws):
         with self._lock:
-            self._subscribers.discard(ws)
+            self._subscribers.pop(ws, None)
+
+    async def writer(self, ws, queue):
+        """单连接串行写出队列；任何发送异常都退出并由 WS 处理器清理。"""
+        try:
+            while True:
+                payload = await queue.get()
+                await ws.send_json(payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        finally:
+            self.unsubscribe(ws)
 
     def notify(self, payload: dict):
         """向全部浏览器直推一条事件（关停通知等，不经 EventBus）。"""
         with self._lock:
-            subs = list(self._subscribers)
             loop = self._loop
-        if loop is None:
-            return
-        for ws in subs:
-            try:
-                asyncio.run_coroutine_threadsafe(_safe_send(ws, payload), loop)
-            except Exception:
-                pass
+            queues = list(self._subscribers.values())
+            if loop is None:
+                return
+            for queue in queues:
+                try:
+                    loop.call_soon_threadsafe(self._enqueue_nowait, queue, payload)
+                except RuntimeError:
+                    pass
 
     def close_all(self):
         """关停时主动断开所有浏览器连接。
@@ -144,7 +180,7 @@ class EventHub:
         自动重连，于是"关闭面板"看起来像死机。这里由面板主动发关闭帧。
         """
         with self._lock:
-            subs, self._subscribers = list(self._subscribers), set()
+            subs, self._subscribers = list(self._subscribers), {}
             loop = self._loop
         if loop is None:
             return
@@ -1283,13 +1319,21 @@ async def handle_ws(request):
     """事件推送：日志、状态、消息、错误。"""
     ws = web.WebSocketResponse(heartbeat=30)
     await ws.prepare(request)
-    HUB.subscribe(ws)
+    queue = HUB.subscribe(ws)
     await _replay_log_tail(ws)
+    writer_task = asyncio.create_task(HUB.writer(ws, queue))
     try:
         async for msg in ws:
             if msg.type == WSMsgType.ERROR:
                 break
     finally:
+        writer_task.cancel()
+        try:
+            await writer_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
         HUB.unsubscribe(ws)
     return ws
 

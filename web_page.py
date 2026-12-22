@@ -1786,13 +1786,32 @@ function rebuildLogView(){
   }
   logs.scrollTop = logs.scrollHeight;
 }
-function addFeed(sender, content, source){
+const feedSeen = new Set();
+const feedSeenOrder = [];
+function markFeedSeen(id){
+  if(id === undefined || id === null) return false;
+  const key = String(id);
+  if(feedSeen.has(key)) return false;
+  feedSeen.add(key);
+  feedSeenOrder.push(key);
+  if(feedSeenOrder.length > 300){
+    const old = feedSeenOrder.shift();
+    feedSeen.delete(old);
+  }
+  return true;
+}
+function addFeed(sender, content, source, id){
+  if(!markFeedSeen(id)) return;
   const feed = $('feed');
   if(feed.querySelector('.hint')) feed.innerHTML = '';
   const div = document.createElement('div');
   div.className = 'msg';
-  const safe = String(content).replace(/[<>&]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]));
-  div.innerHTML = `<div class="who">${sender} · ${source||''}</div><div>${safe}</div>`;
+  const who = document.createElement('div');
+  who.className = 'who';
+  who.textContent = `${sender ?? ''} · ${source || ''}`;
+  const body = document.createElement('div');
+  body.textContent = String(content ?? '');
+  div.append(who, body);
   feed.prepend(div);
   // 条数上限：超出后丢弃最旧的一条，容器另有 CSS 限高，双击查看需滚动
   while(feed.childNodes.length > 30) feed.removeChild(feed.lastChild);
@@ -1810,7 +1829,7 @@ function connectWS(){
     if(m.type === 'log') pushLog(m.cat, m.line, m.level);
     else if(m.type === 'status') toast(m.text);
     else if(m.type === 'error') toast('错误：' + m.text);
-    else if(m.type === 'message') addFeed(m.sender, m.content, m.source);
+    else if(m.type === 'message') addFeed(m.sender, m.content, m.source, m.id);
     else if(m.type === 'stage'){
       const b = $('stateBadge');
       if(m.done){ b.textContent = sysState || '就绪'; b.className = 'badge'; toast('核心已就绪'); }
