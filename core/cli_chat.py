@@ -490,8 +490,9 @@ def run() -> int:
         from core.cognition import set_local_channel
         set_local_channel(channel)
 
-        # 本地聊天不需要自动拉起 QQ/微信/虚拟桌面等插件。
-        runtime.initialize(autostart_plugins=False)
+        # 终端与内嵌面板共用一套 Runtime：按控制面板保存的插件开关恢复运行，
+        # 这样在面板里启动/停止插件的状态不会因下次启动终端而丢失。
+        runtime.initialize()
         runtime.start_cognitive()
 
         try:

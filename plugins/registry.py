@@ -561,41 +561,44 @@ def update_from_panel(payload: dict) -> dict:
       {"plugin_id": "qq_napcat", "enabled": true, "llm": {...}}
     """
     payload = payload if isinstance(payload, dict) else {}
-    cfg = load_config()
+    # load → modify → save → reload 必须在同一把锁内完成，
+    # 否则连续快速切换插件开关时，后一次请求可能用旧配置覆盖前一次结果。
+    with _LOCK:
+        cfg = load_config()
 
-    if payload.get("active"):
-        candidate = str(payload["active"]).strip()
-        if candidate in cfg["plugins"]:
-            cfg["active"] = candidate
+        if payload.get("active"):
+            candidate = str(payload["active"]).strip()
+            if candidate in cfg["plugins"]:
+                cfg["active"] = candidate
 
-    updates = payload.get("plugins")
-    if not isinstance(updates, dict):
-        plugin_id = str(payload.get("plugin_id") or "").strip()
-        updates = {plugin_id: payload} if plugin_id else {}
+        updates = payload.get("plugins")
+        if not isinstance(updates, dict):
+            plugin_id = str(payload.get("plugin_id") or "").strip()
+            updates = {plugin_id: payload} if plugin_id else {}
 
-    for plugin_id, update in updates.items():
-        if plugin_id not in cfg["plugins"] or not isinstance(update, dict):
-            continue
-        entry = cfg["plugins"][plugin_id]
-        if "enabled" in update:
-            entry["enabled"] = bool(update["enabled"])
-        if "autostart" in update:
-            entry["autostart"] = bool(update["autostart"])
-        if "follow_global_behavior" in update:
-            entry["follow_global_behavior"] = bool(update["follow_global_behavior"])
-        if "action_include_reasoning" in update:
-            entry["action_include_reasoning"] = bool(update["action_include_reasoning"])
-        if "llm" in update:
-            entry["llm"] = _merge_llm(entry.get("llm") or {}, update.get("llm") or {})
-        if "action_llm" in update:
-            entry["action_llm"] = _merge_llm(
-                entry.get("action_llm") or {}, update.get("action_llm") or {}
-            )
+        for plugin_id, update in updates.items():
+            if plugin_id not in cfg["plugins"] or not isinstance(update, dict):
+                continue
+            entry = cfg["plugins"][plugin_id]
+            if "enabled" in update:
+                entry["enabled"] = bool(update["enabled"])
+            if "autostart" in update:
+                entry["autostart"] = bool(update["autostart"])
+            if "follow_global_behavior" in update:
+                entry["follow_global_behavior"] = bool(update["follow_global_behavior"])
+            if "action_include_reasoning" in update:
+                entry["action_include_reasoning"] = bool(update["action_include_reasoning"])
+            if "llm" in update:
+                entry["llm"] = _merge_llm(entry.get("llm") or {}, update.get("llm") or {})
+            if "action_llm" in update:
+                entry["action_llm"] = _merge_llm(
+                    entry.get("action_llm") or {}, update.get("action_llm") or {}
+                )
 
-    if not save_config(cfg):
-        raise OSError(f"插件配置写入失败: {CONFIG_FILE}")
-    reload()
-    return {"active": get_active_id(), "plugins": list_plugins()}
+        if not save_config(cfg):
+            raise OSError(f"插件配置写入失败: {CONFIG_FILE}")
+        reload()
+        return {"active": get_active_id(), "plugins": list_plugins()}
 
 
 def plugin_config_path() -> str:

@@ -1047,6 +1047,8 @@ class Runtime:
         if self.qq_thread:
             # 关停已走优雅路径（等认知循环收尾 + 落盘），给足时间但不再无限等待
             self.qq_thread.join(timeout=30)
+            if not self.qq_thread.is_alive():
+                self.qq_thread = None
 
     def set_speed(self, speed):
         self.initialize()
